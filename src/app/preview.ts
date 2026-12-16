@@ -101,6 +101,11 @@ export class Preview {
       return res.beatmap;
     }
     if (res) throw new Error(res.error);
+    if (state.watcher.client === 'lazer') {
+      throw new Error(state.watcher.lazerScan?.phase === 'done'
+        ? 'lazer 文件库中找不到这张谱面（可能已被删除），可以手动导入对应的 .osu'
+        : 'lazer 文件库仍在索引中，这张谱面还没找到：请稍候再试，或手动导入对应的 .osu');
+    }
     throw new Error(lib.songs
       ? '在 osu!.db 和 Songs 中都找不到这张谱面（可能已被删除），可以手动导入对应的 .osu'
       : '找不到这张谱面：请绑定 osu! 根目录，或手动导入对应的 .osu');

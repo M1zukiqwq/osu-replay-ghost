@@ -48,6 +48,22 @@ try {
   check(bg === 'sticky', 'tailwind styles applied (header is sticky)');
   if (shots) await page.screenshot({ path: join(import.meta.dirname, '../dist/smoke-1.png'), fullPage: true });
 
+  // The bind dialog offers both clients, each with a picker and a one-off snapshot read, and closes on Esc.
+  await page.click('#btnBindOsuDir');
+  await settle();
+  const cards = await page.$$eval('#connectClientCards [data-client]', (els) => els.map((e) => ({
+    client: e.getAttribute('data-client'),
+    pick: !!e.querySelector('[data-action="pick"]'),
+    snapshot: !!e.querySelector('[data-action="snapshot"]'),
+  })));
+  check(cards.map((c) => c.client).sort().join() === 'lazer,stable' && cards.every((c) => c.pick && c.snapshot),
+    `bind dialog: stable and lazer cards with both actions (${JSON.stringify(cards)})`);
+  const modalOverflow = await page.$eval('#connectModal', (e) => e.scrollWidth > e.clientWidth + 1);
+  check(!modalOverflow, 'bind dialog: no horizontal overflow');
+  await page.keyboard.press('Escape');
+  await settle();
+  check(await page.$eval('#connectModal', (e) => e.classList.contains('hidden')), 'bind dialog closes on Esc');
+
   // The 4:3 playfield must never grow over the key HUD column, even when that column is tall.
   await page.click('#btnSelectAllReplays');
   for (const width of [1600, 1250]) {

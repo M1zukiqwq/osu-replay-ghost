@@ -1,7 +1,7 @@
 import { md5Bytes } from '../binary/md5';
 import { computeSliderPath, positionAtDistance, sliderProgressAt } from '../beatmap/sliderPath';
 import { TimingLookup, spanDurationFor } from '../beatmap/timing';
-import type { Beatmap, CurveType, DataSource, HitObject, TimingPoint, Vec2 } from '../types';
+import type { Beatmap, BeatmapInfo, CurveType, DataSource, HitObject, TimingPoint, Vec2 } from '../types';
 
 export const COMBO_COLOR_COUNT = 4;
 export const MIN_DURATION_MS = 10000;
@@ -226,6 +226,75 @@ export function parseOsu(bytes: Uint8Array, opts: ParseOsuOptions = {}): Beatmap
     durationMs: durationFromObjects(hitObjects),
     source: opts.source ?? 'file',
     modifiedAt: opts.modifiedAt ?? null,
+  };
+}
+
+/** `osu file format v…` after an optional BOM / whitespace (sniffing files of unknown type). */
+export function looksLikeOsu(head: Uint8Array): boolean {
+  let i = head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf ? 3 : 0;
+  while (i < head.length && (head[i] === 0x20 || head[i] === 0x09 || head[i] === 0x0d || head[i] === 0x0a)) i++;
+  const magic = 'osu file format v';
+  if (head.length - i < magic.length) return false;
+  for (let k = 0; k < magic.length; k++) if (head[i + k] !== magic.charCodeAt(k)) return false;
+  return true;
+}
+
+/**
+ * Browser metadata of a .osu without building hit objects (indexing lazer's file store, where thousands of
+ * beatmaps may need a pass). Object count and length come from the first fields of each object line.
+ */
+export function readOsuInfo(bytes: Uint8Array): BeatmapInfo {
+  let text = new TextDecoder('utf-8').decode(bytes);
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  if (!/^\s*osu file format v\d+/.test(text)) throw new OsuParseError('不是有效的 .osu 文件（缺少 “osu file format” 文件头）');
+  const kv: Record<string, string> = {};
+  let section = '';
+  let objects = 0;
+  let end = 0;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('//')) continue;
+    if (line.startsWith('[') && line.endsWith(']')) {
+      section = line.slice(1, -1);
+      continue;
+    }
+    if (section === 'General' || section === 'Metadata' || section === 'Difficulty') {
+      const idx = line.indexOf(':');
+      if (idx > 0) kv[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    } else if (section === 'HitObjects') {
+      const p = line.split(',', 7);
+      const time = parseFloat(p[2]);
+      if (!Number.isFinite(time)) continue;
+      objects++;
+      const type = parseInt(p[3], 10);
+      // Spinners carry their end time; slider lengths would need timing points, so they count from the head.
+      const endTime = type & 8 ? parseFloat(p[5]) : time;
+      end = Math.max(end, Number.isFinite(endTime) ? endTime : time);
+    }
+  }
+  const od = num(kv.OverallDifficulty, 5);
+  return {
+    md5: md5Bytes(bytes),
+    beatmapId: positiveId(kv.BeatmapID),
+    beatmapSetId: positiveId(kv.BeatmapSetID),
+    artist: kv.Artist ?? '',
+    artistUnicode: kv.ArtistUnicode ?? '',
+    title: kv.Title ?? '',
+    titleUnicode: kv.TitleUnicode ?? '',
+    creator: kv.Creator ?? '',
+    version: kv.Version ?? '',
+    source: kv.Source ?? '',
+    tags: kv.Tags ?? '',
+    mode: Math.round(num(kv.Mode, 0)),
+    rankedStatus: null,
+    cs: num(kv.CircleSize, 5),
+    ar: num(kv.ApproachRate, od),
+    od,
+    hp: num(kv.HPDrainRate, 5),
+    stars: null,
+    totalTimeMs: objects ? Math.round(end) : null,
+    objectCount: objects,
+    lastPlayedAt: null,
   };
 }
 

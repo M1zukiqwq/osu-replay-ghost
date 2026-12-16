@@ -2,7 +2,7 @@
 
 # osu-replay-ghost
 
-**Analyze osu! stable replays in your browser: find misses by time slice, overlay ghost trails from multiple replays, and step through K1/K2 input frame by frame**
+**Analyze osu! stable and osu!lazer replays in your browser: find misses by time slice, overlay ghost trails from multiple replays, and step through K1/K2 input frame by frame**
 
 [简体中文](README.md) | English
 
@@ -19,7 +19,7 @@
 
 ## What is it
 
-You just played a map. Which seconds did you break combo in? Did you overaim or underaim? Could your single-tapping keep up? This tool loads osu! stable `.osr` replays and `.osu` beatmaps into the browser. It cuts the map into time slices and counts misses in each one, then plays the replay back frame by frame on a 512×384 playfield. Overlay your latest attempt with your personal best and you can see exactly where the two cursor paths split.
+You just played a map. Which seconds did you break combo in? Did you overaim or underaim? Could your single-tapping keep up? This tool loads osu! stable or osu!lazer `.osr` replays and `.osu` beatmaps into the browser. It cuts the map into time slices and counts misses in each one, then plays the replay back frame by frame on a 512×384 playfield. Overlay your latest attempt with your personal best and you can see exactly where the two cursor paths split.
 
 Everything is parsed and computed locally in your browser. **No files are uploaded**, and the production build works fully offline.
 
@@ -35,6 +35,11 @@ Everything is parsed and computed locally in your browser. **No files are upload
   - osu! only writes `osu!.db` when the game exits, so maps downloaded during the current session may be missing from it. Opening such a map hashes only the `Songs/` folders that `osu!.db` doesn't list.
   - Only the last few beatmaps opened from the browser stay in memory; older ones are released together with their replays.
   - You can also pick files manually, or drop `.osr` / `.osu` / `osu!.db` anywhere on the page.
+- **osu!lazer support**
+  - Bind lazer's data folder (the one with `client.realm` and `files/`) directly; no need to export replays one by one. lazer stores every file under its SHA-256 without an extension and `client.realm` can't be read in a browser, so the first bind reads the first few dozen bytes of each file to tell beatmaps, replays and everything else apart (in a background thread; you can browse while it indexes). Results are cached in IndexedDB by file hash, so binding again is nearly instant.
+  - New plays are picked up live through `FileSystemObserver` as well; without it the store is checked every 10–60 seconds.
+  - `.osr` files exported from lazer (version ≥ 30000000) can be dropped in too. The score JSON at the end of the file is read: full mod settings (custom rates, Difficulty Adjust, Mirror, Classic), lazer accuracy (slider ticks and tails included) and rank.
+  - Replay cards carry a "lazer" badge whose tooltip says which judgement rules were simulated. Mods that move objects or alter input (Random, Wiggle, Magnetised, Relax, …) are flagged with a warning.
 - **Grouping by beatmap**: replays are grouped by beatmap MD5, and different versions of the same BeatmapID are listed separately. Replays whose beatmap isn't loaded yet wait in a "pending" list and attach themselves once you import the matching `.osu`.
 - **Time-slice diagnosis**
   - Choose 1, 2, 3 or 5 second slices. Grey means there are no judgements. Other colours indicate misses, slider breaks, 100s/50s or all 300s. Long maps initially fit the available width. Select 「放大」 to inspect individual slices.
@@ -52,7 +57,7 @@ Everything is parsed and computed locally in your browser. **No files are upload
   - Overaim / underaim radar.
   - Hit-error histogram and key hold times.
   - Cursor speed curves (all replays aligned on one time axis) and tap intervals.
-- **Mods**: HR / EZ adjust CS, AR and OD. HR replays are flipped back into beatmap coordinates, so replays with different mods can still be overlaid.
+- **Mods**: HR / EZ / Difficulty Adjust adjust CS, AR and OD. HR and lazer Mirror replays are flipped back into beatmap coordinates, and DT / HT honour lazer's custom rates, so replays with different mods can still be overlaid.
 - **Demo mode**: 2 demo beatmaps and 5 synthetic replays are built in, so the page is useful the moment you open it. All demo data is labelled "演示" (demo) and can be removed with one click once you import real data.
 
 ## Quick start
@@ -82,14 +87,34 @@ npm run preview    # preview dist/ locally
 ### Option 1: Bind your osu! folder (recommended)
 
 1. Open the page in **Chrome or Edge**. Folder binding relies on the File System Access API.
-2. Click 「绑定 osu! 目录」 (bind osu! folder) in the header and select your osu! stable install folder:
-   - Windows default: `%LOCALAPPDATA%\osu!`
-   - macOS (Wine wrapper): `/Applications/osu!.app/Contents/Resources/drive_c/Program Files/osu!/`. Press <kbd>⌘</kbd><kbd>⇧</kbd><kbd>G</kbd> in the picker to type the path.
+2. Click 「绑定 osu! 目录」 (bind osu! folder) in the header and pick your client in the dialog:
+   - **osu! stable**: the game's install folder (with `osu!.exe`, `osu!.db`, `Songs`).
+   - **osu!lazer**: the **data folder** (with `client.realm` and `files`), not the install folder. In lazer, Settings → General → Installation → "Open osu! folder" takes you there. Picking its `files` folder works too.
+
+   Picking the wrong card is harmless: the client is detected from the folder's contents.
 3. Once bound, the beatmap browser on the left switches to 「最近游玩」 (recently played). Click a beatmap and only then are its local replays read; you can also find beatmaps by ID or keyword under 「搜索」 (search).
 4. After every play, that beatmap moves to the top of the recent list. If you are looking at that beatmap, the new replay is added right away.
 5. If your osu! config puts Songs outside the osu! folder, an "authorise Songs" button appears. If there's no `osu!.db`, you can click 「扫描 Songs」 (scan Songs) to match beatmaps by hashing every `.osu`. This is slower and runs in a background thread.
 
 After a page reload, click 「恢复绑定」 (restore binding) and grant access again. You don't have to pick the folder again.
+
+#### "This folder contains system files"?
+
+For security, Chrome and Edge refuse to let pages bind system folders or anything inside them: `AppData` (Roaming and Local) and `Program Files` on Windows, `~/Library` and `/Applications` on macOS. That happens to cover both clients' default locations:
+
+| Client | Default location | Can be bound directly |
+| --- | --- | --- |
+| stable (Windows) | `%LOCALAPPDATA%\osu!` | no |
+| stable (macOS Wine wrapper) | `/Applications/osu!.app/…/drive_c/Program Files/osu!` | no |
+| lazer (Windows) | `%APPDATA%\osu` | no |
+| lazer (macOS) | `~/Library/Application Support/osu` | no |
+| lazer (Linux) | `~/.local/share/osu` | yes |
+
+Workarounds:
+
+- **lazer**: in the game, open Settings → General → Installation → "Change folder location...", move the data somewhere ordinary (e.g. `D:\osu-lazer`) and bind the new folder. lazer migrates the files and remembers the new location.
+- **stable**: move the whole osu! folder somewhere ordinary (e.g. `D:\Games\osu!`) and launch `osu!.exe` from there.
+- Or click 「一次性读取」 (one-off read) in the dialog: it reads a snapshot through a folder upload, which isn't subject to this restriction, but won't see later plays.
 
 ### Option 2: Manual import
 
@@ -117,6 +142,12 @@ Click 「导入文件」 (manual import), or drop files onto the page. Replays f
     - The result is the share of parts hit: all = 300, at least half = 100, any = 50, none = miss.
   - **Slider break**: the head, a tick or a repeat was dropped (the tail doesn't count), but the slider as a whole is not a miss. Slider breaks are counted separately and never added to misses, matching how the game counts misses.
   - Spinners are excluded from aim and timing.
+  - **lazer replays are judged by lazer's rules** (without the Classic mod):
+    - Hits follow StartTimeOrderedHitPolicy: hitting a later circle turns every earlier unjudged circle into a miss; a press is only blocked while the previous object's start time is still ahead.
+    - Slider heads are judged by timing (300 / 100 / 50) and give the whole slider its result; ticks / repeats / the tail only affect breaks and combo.
+    - The slider tail check uses lazer's timing.
+    - With Classic on, its settings switch back to stable's note lock and slider scoring.
+  - Mods that change object positions, timing or input (Random, Target Practice, Wiggle, Magnetised, Repel, Wind Up / Down, Adaptive Speed, Relax, Autopilot, …) make the simulation approximate; cards show a ⚠ badge.
   - Stacking offsets are not modelled yet.
 - **Anything that can't be computed is shown as "—"** rather than a default value. For example, UR shows "—" when a range has fewer than 2 hits.
 - Every range statistic uses half-open intervals `[start, end)`, so an object on a slice boundary is counted in exactly one slice.
@@ -128,11 +159,12 @@ npm test             # unit tests (Vitest)
 npm run typecheck    # type check
 npm run smoke        # build + end-to-end checks in headless Chrome (external network blocked)
 npm run perf         # frame rate and drag responsiveness on a 5-minute / 1500-object map
+npm run e2e:lazer    # binding, indexing, new-play detection and index rebuild against a simulated lazer data folder
 npm run fixtures     # regenerate test fixtures (needs Python 3)
 npm run screenshot   # regenerate docs/screenshot.png
 ```
 
-`smoke`, `perf` and `screenshot` check common browser paths on Windows, macOS and Linux. Use `CHROME_PATH` for a custom executable and `PYTHON` for a Python 3 interpreter. The performance test overlays four replays by default. Set `REPLAY_COUNT` to change this number.
+`smoke`, `e2e:lazer`, `perf` and `screenshot` check common browser paths on Windows, macOS and Linux. Use `CHROME_PATH` for a custom executable and `PYTHON` for a Python 3 interpreter. The performance test overlays four replays by default. Set `REPLAY_COUNT` to change this number.
 
 ### Project layout
 
@@ -143,11 +175,11 @@ src/
     lzma/        LZMA decoder/encoder (no dependencies)
     formats/     .osr / .osu / osu!.db parsing and writing
     beatmap/     timing (red/green lines), slider paths (L / P / B / C), mod difficulty
-    replay/      frame decoding, HR flip, key press events
+    replay/      frame decoding, HR / Mirror flips, key press events, lazer score JSON and mods
     analysis/    judgement, aim decomposition, metrics, time slices, speed resampling
     demo/        seeded PRNG, synthetic replays, demo beatmaps
   worker/      Web Worker for beatmap parsing, library search, replay decoding and judgement
-  app/         state and actions, import pipeline, beatmap library, folder watcher (file names only), beatmap browser, replay preview
+  app/         state and actions, import pipeline, beatmap library, folder watcher (file names only), lazer file store index, beatmap browser, replay preview
   ui/          rendering (canvas, charts, panels)
 scripts/       fixture generation, end-to-end checks, perf checks, screenshots
 tests/         unit tests and fixtures (all fixtures are generated by scripts)
@@ -163,12 +195,14 @@ tests/         unit tests and fixtures (all fixtures are generated by scripts)
 
 ## Known limitations
 
-- Only osu!standard and osu! stable local replays are supported. Taiko / catch / mania replays are skipped with a reason.
+- Only osu!standard is supported. Taiko / catch / mania replays are skipped with a reason.
+- lazer's `client.realm` can't be read in a browser, so lazer collections, set grouping and online status aren't available; beatmap info comes straight from the `.osu` files. The first lazer index reads the start of every file in the store, which can take a minute or two for large libraries.
 - Judgement is an approximation (see above) and may not match the game exactly.
 - Folder binding needs the File System Access API, which only Chromium-based browsers (Chrome, Edge, …) support today; live change events also need `FileSystemObserver` (version 133+), and older versions fall back to timed checks. Other browsers can only read a one-off snapshot through a folder picker.
 - The timestamp in `Data/r/` names is read as either a Windows FILETIME or .NET ticks, whichever gives a plausible year. It is only used to sort the recent list.
 - These have only been tested with synthetic data so far; feedback from real setups is welcome:
-  - the full flow after binding a real stable install
+  - the full flow after binding a real stable install and a real lazer data folder
+  - agreement of lazer-rule judgements (hit order, slider head scoring) with the game
   - the coordinate flip for HR replays
   - range dragging on touch devices
 

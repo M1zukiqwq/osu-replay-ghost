@@ -6,7 +6,8 @@ import { SearchIndex } from './beatmapSearch';
 import { parseOsuDb, type OsuDbIndex } from './formats/osudb';
 import { buildFrames } from './replay/frames';
 import { decodeReplayFile, type DecodedReplay } from './replay/decode';
-import type { Beatmap, BeatmapInfo, Frame, ReplayAnalysis } from './types';
+import { classifyLazerFiles } from './lazerFiles';
+import type { Beatmap, BeatmapInfo, Frame, ModProfile, ReplayAnalysis } from './types';
 
 export interface SynthResult { frames: Frame[]; analysis: ReplayAnalysis }
 export type DecodedScore = DecodedReplay & { analysis: ReplayAnalysis | null };
@@ -28,10 +29,10 @@ export function createEngineOps() {
       if (map) cached = map;
       const dec = decodeReplayFile(bytes);
       const analysis = dec.frames && cached?.md5 === dec.header.beatmapMd5
-        ? analyzeReplay(cached, dec.frames, dec.header.mods) : null;
+        ? analyzeReplay(cached, dec.frames, dec.profile) : null;
       return { ...dec, analysis };
     },
-    analyze(beatmap: Beatmap, frames: Frame[], mods: number): ReplayAnalysis {
+    analyze(beatmap: Beatmap, frames: Frame[], mods: number | ModProfile): ReplayAnalysis {
       return analyzeReplay(beatmap, frames, mods);
     },
     parseOsuDb(bytes: Uint8Array): OsuDbIndex {
@@ -39,6 +40,11 @@ export function createEngineOps() {
       index = new SearchIndex(db.entries.filter(e => e.fileName));
       return db;
     },
+    /** Adds maps found in lazer's file store to the resident search index. */
+    addSearchEntries(entries: BeatmapInfo[]) {
+      index.add(entries);
+    },
+    classifyLazerFiles,
     synthesize(beatmap: Beatmap, cfg: SynthConfig): SynthResult {
       const raw = generateSyntheticFrames(beatmap, cfg);
       const frames = buildFrames(raw, cfg.mods);

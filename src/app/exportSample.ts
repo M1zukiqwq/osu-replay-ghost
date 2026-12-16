@@ -36,8 +36,10 @@ export function buildSampleFiles(beatmap: Beatmap, replay: Replay | null): Sampl
     lifeBar: '',
     playedAt: replay.playedAt,
     onlineScoreId: 0n,
+    lazer: replay.lazer,
   };
-  out.osr = writeOsr(header, framesToRaw(replay.frames, replay.mods));
+  // lazer files carry no (256, -500) placeholder frames.
+  out.osr = writeOsr(header, framesToRaw(replay.frames, replay.modProfile, replay.client !== 'lazer'));
   out.osrName = `${safeName(replay.playerName)} - ${base} (sample).osr`;
   return out;
 }

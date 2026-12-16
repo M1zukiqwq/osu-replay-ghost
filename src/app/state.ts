@@ -1,4 +1,4 @@
-import type { Beatmap, BeatmapInfo, Replay, Scope } from '../core/types';
+import type { Beatmap, BeatmapInfo, GameClient, Replay, Scope } from '../core/types';
 import type { AnalyzedReplay } from '../core/analysis/metrics';
 
 export const REPLAY_COLORS = ['#60a5fa', '#a78bfa', '#fbbf24', '#34d399', '#fb923c', '#bef264', '#e879f9'] as const;
@@ -38,9 +38,28 @@ export interface WatcherState {
   songsAvailable: boolean;
   songsNeedsAuth: string | null;
   songsScan: { done: number; total: number } | null;
-  /** Replays listed in Data/r (names only, nothing is opened). */
+  /** Replays listed in Data/r (names only, nothing is opened); for lazer, osu!standard replays found in files/. */
   localReplays: number;
   restorable: string | null;
+  /** Which client's folder is bound; null while nothing is bound. */
+  client: GameClient | null;
+  /** lazer only: progress of indexing the content-addressed file store. */
+  lazerScan: LazerScanState | null;
+}
+
+export interface LazerScanState {
+  phase: 'listing' | 'indexing' | 'done';
+  /** Leaf folders processed (out of 256). */
+  done: number;
+  total: number;
+  /** Files sniffed so far / found in the store. */
+  files: number;
+  /** Files served from the IndexedDB cache instead of being read again. */
+  cached: number;
+  replays: number;
+  beatmaps: number;
+  startedAt: number;
+  finishedAt: number | null;
 }
 
 export type BrowserTab = 'recent' | 'search' | 'loaded';
@@ -126,6 +145,7 @@ function initialState(): AppState {
     watcher: {
       status: 'unbound', rootName: null, mode: null, detection: null, lastScanAt: null, error: null, dbEntries: null,
       songsAvailable: false, songsNeedsAuth: null, songsScan: null, localReplays: 0, restorable: null,
+      client: null, lazerScan: null,
     },
     browser: { tab: 'loaded', query: '', recent: [], recentTotal: 0, results: [], resultTotal: 0 },
     preview: { key: null, loading: false, total: null, loaded: 0, failed: 0, error: null },

@@ -28,6 +28,7 @@
       <div class="header-tools">
         <div id="watcherStatusBadge" class="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900/90 border border-slate-700/80 text-xs max-w-[460px]">
           <span id="watcherDot" class="w-2 h-2 shrink-0 rounded-full bg-emerald-400 animate-pulse"></span>
+          <span id="watcherClientChip" class="hidden"></span>
           <span id="watcherStatusText" class="text-slate-300 font-medium truncate">内置演示库已就绪 (未绑定本地目录)</span>
         </div>
         <button id="pendingBadge" type="button" class="hidden px-2 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300 text-xs font-semibold" title="查看等待匹配谱面的回放"></button>
@@ -35,7 +36,7 @@
 
         <button id="btnBindOsuDir" type="button" class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-pink-600 to-rose-500 hover:from-pink-500 hover:to-rose-400 text-white font-semibold text-xs shadow-md shadow-pink-600/20 transition">
           <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>
-          <span>绑定 osu! 目录</span>
+          <span id="btnBindOsuDirLabel">绑定 osu! 目录</span>
         </button>
         <input id="fallbackDirInput" type="file" webkitdirectory directory multiple class="hidden" />
 
@@ -81,6 +82,7 @@
           <input id="beatmapSearchInput" aria-label="搜索谱面" type="text" placeholder="搜名称、ID、链接或 MD5…" class="w-full bg-slate-900/90 border border-slate-700/80 focus:border-pink-500 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-500 outline-none transition" />
           <svg class="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
         </div>
+        <div id="lazerScanCard" class="hidden"></div>
         <p id="browserHint" class="text-[11px] text-slate-500 mb-2 leading-relaxed"></p>
         <div id="beatmapGroupList" class="flex flex-col gap-2 max-h-72 overflow-y-auto pr-0.5"></div>
       </section>
@@ -367,7 +369,7 @@
       <div class="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
         <div class="flex items-center gap-2">
           <span class="w-2.5 h-5 rounded-sm bg-pink-500"></span>
-          <h3 id="importModalTitle" class="text-base font-bold text-white">导入本地 osu! stable 回放 (.osr) 与谱面 (.osu)</h3>
+          <h3 id="importModalTitle" class="text-base font-bold text-white">导入回放 (.osr) 与谱面 (.osu)</h3>
         </div>
         <button id="btnCloseImportModal" type="button" class="text-slate-400 hover:text-white text-sm px-2 py-1 rounded" aria-label="关闭">✕</button>
       </div>
@@ -375,7 +377,7 @@
         <label for="manualFileInput" id="dropZoneArea" class="border-2 border-dashed border-slate-700 hover:border-pink-500 bg-slate-900/60 rounded-xl p-6 flex flex-col items-center justify-center gap-2 cursor-pointer transition text-center">
           <svg class="w-9 h-9 text-pink-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"/></svg>
           <div class="font-semibold text-sm text-white">点击选择或拖入 .osr 回放文件 / .osu 谱面文件 / osu!.db</div>
-          <p class="text-[11px] text-slate-400">支持同时导入多个文件（也可以直接拖到页面任意位置）。回放通过谱面 MD5 与谱面自动关联；osu!.db 用来建立谱面库索引。</p>
+          <p class="text-[11px] text-slate-400">支持同时导入多个文件（也可以直接拖到页面任意位置）。osu! stable 与 osu!lazer 导出的 .osr 都可以；回放通过谱面 MD5 与谱面自动关联；osu!.db 用来建立谱面库索引。</p>
           <input id="manualFileInput" type="file" multiple accept=".osr,.osu,.db" class="hidden" />
         </label>
 
@@ -388,16 +390,11 @@
         </div>
 
         <div class="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 space-y-2">
-          <div class="font-bold text-slate-200 flex items-center justify-between">
-            <span>💡 绑定本地 osu! 根目录自动监听说明</span>
-            <span class="text-[10px] font-mono text-emerald-400">File System Access API</span>
+          <div class="font-bold text-slate-200 flex items-center justify-between gap-2">
+            <span>💡 想自动发现新成绩？</span>
+            <button id="btnImportOpenConnect" type="button" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-pink-300 border border-pink-500/30 text-[11px] font-semibold transition">绑定 osu! 目录…</button>
           </div>
-          <p class="text-[11px] text-slate-400 leading-relaxed">点击顶部 <strong class="text-pink-300">「绑定本地 osu! 根目录」</strong> 并选择你的 <code class="text-slate-200">osu!</code> 安装文件夹后，本应用会：</p>
-          <ul class="list-disc list-inside text-[11px] text-slate-400 space-y-1">
-            <li>读取 <code class="text-cyan-300">osu!.db</code> 建立「谱面 MD5 → Songs 文件」索引，回放需要哪张谱面就按需从 <code class="text-cyan-300">Songs/</code> 读取哪张；</li>
-            <li>记录 <code class="text-pink-300">Data/r/</code> 与 <code class="text-pink-300">Replays/</code> 中已有的回放作为基线（不会自动导入历史成绩，可用顶栏按钮按需导入），之后每 3 秒检查一次新文件并自动导入；</li>
-            <li>macOS 上 stable 通常位于 <code class="text-slate-200">/Applications/osu!.app/Contents/Resources/drive_c/Program Files/osu!/</code>，选择框里可按 ⌘⇧G 直接输入路径。</li>
-          </ul>
+          <p class="text-[11px] text-slate-400 leading-relaxed">绑定 <strong class="text-pink-300">osu! stable</strong> 的游戏目录或 <strong class="text-violet-300">osu!lazer</strong> 的数据目录后，谱面按需从本地读取，打完一局新成绩会自动出现在「最近游玩」，不必再手动导入。</p>
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800">
@@ -405,6 +402,24 @@
           <button id="btnCloseImportModalBottom" type="button" class="px-4 py-1.5 rounded-lg bg-pink-500 hover:bg-pink-400 text-white font-semibold text-xs transition">完成</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <div id="connectModal" class="fixed inset-0 z-50 hidden bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-[#121829] border border-slate-700 rounded-2xl max-w-3xl w-full p-5 shadow-2xl max-h-[92vh] overflow-y-auto" role="dialog" aria-modal="true" aria-labelledby="connectModalTitle">
+      <div class="flex items-start justify-between gap-3 border-b border-slate-800 pb-3 mb-4">
+        <div class="flex items-start gap-2">
+          <span class="w-2.5 h-5 mt-0.5 rounded-sm bg-gradient-to-b from-pink-500 to-violet-500"></span>
+          <div>
+            <h3 id="connectModalTitle" class="text-base font-bold text-white">绑定本地 osu!</h3>
+            <p class="text-[11px] text-slate-400 mt-0.5">选择你使用的客户端。页面只读取文件，不会修改任何游戏数据；选错了也没关系，会按目录内容自动识别。</p>
+          </div>
+        </div>
+        <button id="btnCloseConnectModal" type="button" class="text-slate-400 hover:text-white text-sm px-2 py-1 rounded" aria-label="关闭">✕</button>
+      </div>
+      <div id="connectCurrent" class="hidden"></div>
+      <div id="connectClientCards" class="grid gap-3 sm:grid-cols-2"></div>
+      <div id="connectNotes" class="mt-3"></div>
     </div>
   </div>
 

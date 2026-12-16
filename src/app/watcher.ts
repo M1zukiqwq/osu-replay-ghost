@@ -1,14 +1,22 @@
 import { OSR_PEEK_BYTES, peekOsrHeader } from '../core/formats/osr';
 import { parseDataRName } from '../core/formats/replayFiles';
+import type { GameClient } from '../core/types';
 import { removeLocalReplays, updateBrowser, updatePreview, updateWatcher } from './actions';
 import { publishRecent } from './browser';
 import {
   getFileIn, hasFsObserver, listNames, observeDir, tryGetDir, type DirHandle, type FsChangeRecord, type FsObserver,
 } from './fsAccess';
+import { clearLazerCache } from './idb';
 import { resolvePendingFromLibrary, type ImportContext } from './importer';
+import {
+  LazerStore, detectClient, isBucket, lazerHandleFiles, lazerHashFromPath, lazerReplayFile, lazerSnapshotFiles,
+  lazerSongsSource, type LazerDelta, type LazerFiles,
+} from './lazer';
 import { fileMapSongsSource, handleSongsSource } from './library';
 import { ReplayIndex } from './replayIndex';
-import { state } from './state';
+import { state, type LazerScanState } from './state';
+
+export { loadRootHandle, saveRootHandle } from './idb';
 
 /** Polling (only without FileSystemObserver): starts at 3 s, backs off to 15 s while nothing changes. */
 export const POLL_MIN_MS = 3000;
@@ -17,6 +25,11 @@ const POLL_BACKOFF = 1.5;
 /** Quiet time after a change before new replay files are read (osu! may still be writing them). */
 export const SETTLE_MS = 600;
 const HEADER_READ_CONCURRENCY = 8;
+/** lazer without FileSystemObserver: every round lists 256 folders, so it polls less eagerly. */
+export const LAZER_POLL_MIN_MS = 10000;
+export const LAZER_POLL_MAX_MS = 60000;
+/** Recent-list refreshes while the lazer store is being indexed. */
+const LAZER_PUBLISH_MS = 400;
 
 export type ReplayDir = 'data' | 'replays';
 const REPLAY_DIRS: readonly ReplayDir[] = ['data', 'replays'];
@@ -25,9 +38,10 @@ const DIR_LABEL: Record<ReplayDir, string> = { data: 'Data/r', replays: 'Replays
 
 export interface LocalReplayFile {
   key: string;
-  dir: ReplayDir;
+  /** 'lazer': a replay in lazer's file store (name = `<sha256>.osr`). */
+  dir: ReplayDir | 'lazer';
   name: string;
-  /** From the Data/r file name; null for Replays/ files. */
+  /** From the Data/r file name or the lazer replay header; null for Replays/ files. */
   playedAt: number | null;
   getFile(): Promise<File>;
 }
@@ -142,6 +156,11 @@ export class Watcher {
   private pollDelay = POLL_MIN_MS;
   private polling = false;
   private flushing = false;
+  /** lazer binding: the indexed file store, its recursive observer and buckets waiting for a re-list. */
+  private lazer: LazerStore | null = null;
+  private lazerObserver: FsObserver | null = null;
+  private lazerDirty = new Set<string>();
+  private lazerPublishTimer: ReturnType<typeof setTimeout> | null = null;
   /** Bumped on every (re)bind so late async work from an old binding is dropped. */
   private generation = 0;
 
@@ -159,7 +178,12 @@ export class Watcher {
   }
 
   get hasSource(): boolean {
-    return this.source !== null;
+    return this.source !== null || this.lazer !== null;
+  }
+
+  /** The lazer file store while a lazer folder is bound. */
+  get lazerStore(): LazerStore | null {
+    return this.lazer;
   }
 
   /** Local replays of a beatmap known so far (Data/r names + Replays/ headers already read). */
@@ -186,6 +210,12 @@ export class Watcher {
     this.exportedSynced = false;
     this.source = null;
     this.pollDelay = POLL_MIN_MS;
+    this.lazerObserver?.disconnect();
+    this.lazerObserver = null;
+    this.lazer = null;
+    this.lazerDirty.clear();
+    if (this.lazerPublishTimer) clearTimeout(this.lazerPublishTimer);
+    this.lazerPublishTimer = null;
   }
 
   private async loadDb(read: () => Promise<File | null>): Promise<void> {
@@ -211,7 +241,36 @@ export class Watcher {
   /** Called when a map is opened: it no longer counts as a new play. Also refreshes metadata. */
   markSeen(md5: string): void {
     this.fresh.delete(md5);
-    if (this.source) this.publish();
+    if (this.hasSource) this.publish();
+  }
+
+  /**
+   * Binds a picked folder, telling stable's game folder from lazer's data folder (or its `files` folder).
+   * Returns the detected client, or null when the folder is neither (the error is shown in the header).
+   * `onBound` fires as soon as the folder is usable — for lazer that is before its file store is indexed.
+   */
+  async bind(root: DirHandle, onBound?: (client: GameClient) => void): Promise<GameClient | null> {
+    let detected: Awaited<ReturnType<typeof detectClient>>;
+    try {
+      detected = await detectClient(root);
+    } catch (e) {
+      this.stop();
+      updateWatcher({ status: 'error', rootName: root.name, client: null, error: describeError(e) });
+      return null;
+    }
+    if (detected.client === 'lazer') {
+      await this.bindLazer(root, detected.files, onBound);
+      return 'lazer';
+    }
+    if (detected.client === 'stable') {
+      await this.bindHandle(root);
+      if (root === this.root && state.watcher.status === 'bound') onBound?.('stable');
+      return 'stable';
+    }
+    this.stop();
+    this.root = null;
+    updateWatcher({ status: 'error', rootName: root.name, mode: null, client: null, lazerScan: null, error: detected.error });
+    return null;
   }
 
   /** Binds via File System Access API: reads osu!.db, indexes Data/r names, then watches for changes. */
@@ -220,7 +279,7 @@ export class Watcher {
     const gen = this.generation;
     this.root = root;
     updateWatcher({
-      status: 'scanning', rootName: root.name, mode: 'handle', detection: null, error: null,
+      status: 'scanning', rootName: root.name, mode: 'handle', detection: null, error: null, client: 'stable', lazerScan: null,
       dbEntries: null, songsAvailable: false, localReplays: 0, songsNeedsAuth: null, songsScan: null, restorable: null,
     });
     try {
@@ -282,16 +341,28 @@ export class Watcher {
     const gen = this.generation;
     this.root = null;
     const byPath = new Map<string, File>();
+    const lazerFiles = new Map<string, File>();
     let rootName = '';
     for (const f of files) {
       const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
       const parts = rel.split('/');
       rootName ||= parts.length > 1 ? parts[0] : '';
-      byPath.set((parts.length > 1 ? parts.slice(1) : parts).join('/').toLowerCase(), f);
+      const path = (parts.length > 1 ? parts.slice(1) : parts).join('/').toLowerCase();
+      byPath.set(path, f);
+      const hash = lazerHashFromPath(rel);
+      if (hash) lazerFiles.set(hash, f);
+    }
+    if (lazerFiles.size && !byPath.has('osu!.db')) {
+      updateWatcher({
+        status: 'scanning', rootName: rootName || '所选目录', mode: 'files', detection: null, error: null, client: 'lazer',
+        dbEntries: null, songsAvailable: false, localReplays: 0, songsNeedsAuth: null, songsScan: null, lazerScan: null,
+      });
+      await this.startLazer(lazerSnapshotFiles(lazerFiles), gen, null);
+      return;
     }
     updateWatcher({
-      status: 'scanning', rootName: rootName || '所选目录', mode: 'files', detection: null, error: null,
-      dbEntries: null, songsAvailable: false, localReplays: 0, songsNeedsAuth: null, songsScan: null,
+      status: 'scanning', rootName: rootName || '所选目录', mode: 'files', detection: null, error: null, client: 'stable',
+      lazerScan: null, dbEntries: null, songsAvailable: false, localReplays: 0, songsNeedsAuth: null, songsScan: null,
     });
     try {
       await this.loadDb(async () => byPath.get('osu!.db') ?? null);
@@ -332,6 +403,8 @@ export class Watcher {
    * this map. The first call reads the header of every Replays/ file once; later calls only new ones.
    */
   async localReplayFiles(md5: string): Promise<LocalReplayFile[]> {
+    const store = this.lazer;
+    if (store) return this.index.dataRFor(md5).map((r) => this.lazerRef(store, r.name, r.playedAt));
     const source = this.source;
     if (!source) return [];
     await this.syncExported();
@@ -343,6 +416,205 @@ export class Watcher {
 
   private ref(source: ReplaySource, dir: ReplayDir, name: string, playedAt: number | null): LocalReplayFile {
     return { key: `${dir}/${name}`, dir, name, playedAt, getFile: () => source.file(dir, name) };
+  }
+
+  private lazerRef(store: LazerStore, hash: string, playedAt: number | null): LocalReplayFile {
+    return { key: `lazer/${hash}`, dir: 'lazer', name: `${hash}.osr`, playedAt, getFile: () => lazerReplayFile(store.files, hash) };
+  }
+
+  // --- lazer ------------------------------------------------------------------------------------
+
+  /** Forgets the cached classification of lazer's files and indexes the bound folder again. */
+  async rebuildLazerIndex(): Promise<void> {
+    const root = this.root;
+    if (!this.lazer || !root || state.watcher.mode !== 'handle') return;
+    this.stop();
+    await clearLazerCache();
+    await this.bind(root);
+  }
+
+  /** Binds lazer's data folder (or its `files` folder): indexes the file store, then watches it. */
+  async bindLazer(root: DirHandle, filesDir: DirHandle, onBound?: (client: GameClient) => void): Promise<void> {
+    this.stop();
+    const gen = this.generation;
+    this.root = root;
+    updateWatcher({
+      status: 'scanning', rootName: root.name, mode: 'handle', detection: null, error: null, client: 'lazer',
+      dbEntries: null, songsAvailable: false, localReplays: 0, songsNeedsAuth: null, songsScan: null, restorable: null,
+      lazerScan: null,
+    });
+    await this.startLazer(lazerHandleFiles(filesDir), gen, filesDir, onBound);
+  }
+
+  private async startLazer(
+    files: LazerFiles, gen: number, observeHandle: DirHandle | null, onBound?: (client: GameClient) => void,
+  ): Promise<void> {
+    const store = new LazerStore(files, this.ctx.engine);
+    this.lazer = store;
+    this.pollDelay = LAZER_POLL_MIN_MS;
+    this.ctx.library.beginLazerCatalog(this.ctx.engine);
+    this.ctx.library.songs = lazerSongsSource(files);
+    const startedAt = Date.now();
+    const scan: LazerScanState = {
+      phase: 'listing', done: 0, total: 256, files: 0, cached: 0, replays: 0, beatmaps: 0, startedAt, finishedAt: null,
+    };
+    try {
+      if (observeHandle) {
+        // Observe first so nothing written during the initial listing is lost.
+        this.lazerObserver = await observeDir(observeHandle, (records) => {
+          if (gen === this.generation) this.onLazerRecords(records);
+        }, true);
+        if (gen !== this.generation) return;
+      }
+      // Browsing works while the store is indexed; the recent list fills in as replays are found.
+      updateWatcher({ status: 'bound', songsAvailable: true, lazerScan: scan, detection: this.detection() });
+      updateBrowser({ tab: 'recent' });
+      onBound?.('lazer');
+      const totals = await store.scan({
+        isCurrent: () => gen === this.generation,
+        onDelta: (delta) => {
+          // First index: nothing counts as a new play; the open map's list just grows.
+          const forActive = this.applyLazerDelta(delta, false);
+          const active = state.activeKey;
+          if (forActive.length && active && state.preview.key === active) updatePreview({ total: this.index.countFor(active) });
+        },
+        onBucket: (done, total, stats) => {
+          updateWatcher({
+            lazerScan: {
+              ...scan, phase: 'indexing', done, total, files: stats.files, cached: stats.cached,
+              replays: this.index.dataRCount, beatmaps: store.beatmapCount,
+            },
+          });
+        },
+      });
+      if (gen !== this.generation) return;
+      this.publishNow();
+      updateWatcher({
+        status: 'bound', lastScanAt: Date.now(), localReplays: this.index.dataRCount, dbEntries: this.ctx.library.size,
+        lazerScan: {
+          ...scan, phase: 'done', done: 256, files: totals.files, cached: totals.cached,
+          replays: this.index.dataRCount, beatmaps: store.beatmapCount, finishedAt: Date.now(),
+        },
+      });
+      await resolvePendingFromLibrary(this.ctx);
+      if (gen === this.generation) this.schedulePoll();
+    } catch (e) {
+      if (gen === this.generation) updateWatcher({ status: 'error', error: describeError(e) });
+    }
+  }
+
+  /** Folds new store contents into the library and the recent list. `live`: found after the first index. */
+  private applyLazerDelta(delta: LazerDelta, live: boolean): LocalReplayFile[] {
+    const store = this.lazer;
+    if (!store) return [];
+    this.ctx.library.addLazerBeatmaps(delta.beatmaps);
+    for (const hash of delta.removedReplays) {
+      this.onChanged?.(`lazer/${hash}`);
+      this.index.removeDataR(hash);
+    }
+    const active = state.activeKey;
+    const forActive: LocalReplayFile[] = [];
+    for (const { hash, replay } of delta.replays) {
+      if (replay.mode !== 0) continue;
+      if (this.index.addReplay(hash, replay.beatmapMd5, replay.playedAt) === null) continue;
+      if (replay.beatmapMd5 === active) forActive.push(this.lazerRef(store, hash, replay.playedAt));
+      else if (live) this.fresh.add(replay.beatmapMd5);
+    }
+    this.schedulePublish();
+    return forActive;
+  }
+
+  private schedulePublish(): void {
+    if (this.lazerPublishTimer) return;
+    this.lazerPublishTimer = setTimeout(() => this.publishNow(), LAZER_PUBLISH_MS);
+  }
+
+  private publishNow(): void {
+    if (this.lazerPublishTimer) clearTimeout(this.lazerPublishTimer);
+    this.lazerPublishTimer = null;
+    if (!this.hasSource) return;
+    this.publish();
+    updateWatcher({ localReplays: this.index.dataRCount, dbEntries: this.ctx.library.size });
+  }
+
+  private onLazerRecords(records: FsChangeRecord[]): void {
+    for (const r of records) {
+      const parts = r.relativePathComponents;
+      if (r.type === 'unknown' || r.type === 'errored') {
+        if (r.type === 'errored') {
+          this.lazerObserver?.disconnect();
+          this.lazerObserver = null;
+          updateWatcher({ detection: this.detection() });
+          this.schedulePoll();
+        }
+        for (let i = 0; i < 256; i++) {
+          const hex = i.toString(16).padStart(2, '0');
+          this.lazerDirty.add(`${hex[0]}/${hex}`);
+        }
+        continue;
+      }
+      for (const path of [parts, r.relativePathMovedFrom ?? []]) {
+        if (path.length >= 2 && isBucket(`${path[0]}/${path[1]}`)) this.lazerDirty.add(`${path[0]}/${path[1]}`);
+      }
+    }
+    if (this.lazerDirty.size) this.scheduleSettle();
+  }
+
+  /** Re-lists the buckets that changed and hands the previewed map its new replays. */
+  private async flushLazer(store: LazerStore): Promise<void> {
+    if (this.flushing) {
+      this.scheduleSettle();
+      return;
+    }
+    // Wait for the first index: it lists every bucket anyway.
+    if (state.watcher.lazerScan?.phase !== 'done') {
+      if (state.watcher.status !== 'error') this.scheduleSettle();
+      return;
+    }
+    this.flushing = true;
+    const gen = this.generation;
+    try {
+      const buckets = [...this.lazerDirty];
+      this.lazerDirty.clear();
+      const delta = await store.syncBuckets(buckets, () => gen === this.generation);
+      if (gen !== this.generation) return;
+      const forActive = this.applyLazerDelta(delta, true);
+      this.publishNow();
+      updateWatcher({ status: 'bound', error: null, lastScanAt: Date.now() });
+      const active = state.activeKey;
+      if (forActive.length && active && this.onActiveMapFiles) await this.onActiveMapFiles(active, forActive);
+    } catch (e) {
+      if (gen === this.generation) updateWatcher({ status: 'error', error: describeError(e) });
+    } finally {
+      this.flushing = false;
+    }
+  }
+
+  /** lazer polling round: lists every bucket. Returns whether anything changed. */
+  private async pollLazer(store: LazerStore): Promise<boolean> {
+    if (this.polling || this.flushing) return false;
+    this.polling = true;
+    const gen = this.generation;
+    try {
+      const all = Array.from({ length: 256 }, (_, i) => {
+        const hex = i.toString(16).padStart(2, '0');
+        return `${hex[0]}/${hex}`;
+      });
+      const delta = await store.syncBuckets(all, () => gen === this.generation);
+      if (gen !== this.generation) return false;
+      const found = delta.beatmaps.length + delta.replays.length + delta.removedReplays.length > 0;
+      const forActive = this.applyLazerDelta(delta, true);
+      this.publishNow();
+      updateWatcher({ lastScanAt: Date.now() });
+      const active = state.activeKey;
+      if (forActive.length && active && this.onActiveMapFiles) await this.onActiveMapFiles(active, forActive);
+      return found;
+    } catch (e) {
+      if (gen === this.generation) updateWatcher({ status: 'error', error: describeError(e) });
+      return false;
+    } finally {
+      this.polling = false;
+    }
   }
 
   private async syncExported(): Promise<void> {
@@ -375,6 +647,7 @@ export class Watcher {
   // --- change detection -------------------------------------------------------------------------
 
   private detection(): 'events' | 'polling' {
+    if (this.lazer) return this.lazerObserver ? 'events' : 'polling';
     return hasFsObserver() && this.observers.has('data') ? 'events' : 'polling';
   }
 
@@ -442,6 +715,7 @@ export class Watcher {
 
   /** Applies queued changes: indexes new names, reads new Replays/ headers, hands the previewed map its new files. */
   async flush(): Promise<void> {
+    if (this.lazer) return this.flushLazer(this.lazer);
     const source = this.source;
     if (!source) return;
     if (this.flushing) {
@@ -494,7 +768,14 @@ export class Watcher {
   }
 
   private needsPolling(): boolean {
+    if (this.lazer) {
+      return state.watcher.mode === 'handle' && !this.lazerObserver && state.watcher.lazerScan?.phase === 'done';
+    }
     return this.polledDirs().length > 0;
+  }
+
+  private get pollBounds(): [number, number] {
+    return this.lazer ? [LAZER_POLL_MIN_MS, LAZER_POLL_MAX_MS] : [POLL_MIN_MS, POLL_MAX_MS];
   }
 
   private schedulePoll(delay = this.pollDelay): void {
@@ -510,14 +791,15 @@ export class Watcher {
     const gen = this.generation;
     const found = await this.poll();
     if (gen !== this.generation) return;
-    this.pollDelay = found ? POLL_MIN_MS : Math.min(POLL_MAX_MS, Math.round(this.pollDelay * POLL_BACKOFF));
+    const [min, max] = this.pollBounds;
+    this.pollDelay = found ? min : Math.min(max, Math.max(min, Math.round(this.pollDelay * POLL_BACKOFF)));
     this.schedulePoll();
   }
 
   /** Back on the page (tab shown / window focused): check right away and reset the backoff. */
   private wake(): void {
     if (!this.needsPolling()) return;
-    this.pollDelay = POLL_MIN_MS;
+    this.pollDelay = this.pollBounds[0];
     if (this.pollTimer) clearTimeout(this.pollTimer);
     this.pollTimer = null;
     void this.pollRound();
@@ -546,6 +828,7 @@ export class Watcher {
    * anything new turned up.
    */
   async poll(): Promise<boolean> {
+    if (this.lazer) return this.pollLazer(this.lazer);
     const source = this.source;
     if (!source || this.polling) return false;
     this.polling = true;
@@ -598,46 +881,5 @@ export class Watcher {
     } finally {
       if (songs === this.ctx.library.songs) updateWatcher({ songsScan: null });
     }
-  }
-}
-
-// --- IndexedDB persistence of the root handle (restored after a page reload with a permission prompt) ---
-
-const DB_NAME = 'osu-replay-ghost';
-const STORE = 'handles';
-
-function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => req.result.createObjectStore(STORE);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-export async function saveRootHandle(h: DirHandle): Promise<void> {
-  try {
-    const db = await openDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readwrite');
-      tx.objectStore(STORE).put(h, 'root');
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    // persistence is optional
-  }
-}
-
-export async function loadRootHandle(): Promise<DirHandle | null> {
-  try {
-    const db = await openDb();
-    return await new Promise((resolve) => {
-      const req = db.transaction(STORE, 'readonly').objectStore(STORE).get('root');
-      req.onsuccess = () => resolve((req.result as DirHandle) ?? null);
-      req.onerror = () => resolve(null);
-    });
-  } catch {
-    return null;
   }
 }

@@ -1,5 +1,51 @@
 export type DataSource = 'demo' | 'file' | 'library';
 
+/** Which osu! client wrote a replay / owns a bound folder. */
+export type GameClient = 'stable' | 'lazer';
+
+/** One mod as stored in a lazer score (APIMod): acronym plus its non-default settings. */
+export interface LazerMod { acronym: string; settings: Record<string, unknown> }
+
+/** The JSON blob lazer appends to its .osr files (LegacyReplaySoloScoreInfo), keys normalised to snake_case. */
+export interface LazerScoreInfo {
+  onlineId: number | null;
+  mods: LazerMod[];
+  /** HitResult (snake_case, e.g. great, large_tick_hit) → count. */
+  statistics: Record<string, number>;
+  maximumStatistics: Record<string, number>;
+  clientVersion: string;
+  /** lazer ScoreRank name (XH, X, SH, S, A, B, C, D, F); null when absent. */
+  rank: string | null;
+  userId: number | null;
+  totalScoreWithoutMods: number | null;
+  pauses: number[];
+}
+
+/** Judgement rules to simulate. */
+export interface JudgeRules {
+  client: GameClient;
+  /** lazer without CL: slider heads are judged by timing like circles and give the slider its result. */
+  sliderHeadAccuracy: boolean;
+  /** stable / CL: an object stays locked until the previous one is judged. lazer: only until the previous one's start time. */
+  classicNoteLock: boolean;
+}
+
+/** Everything the analysis needs to know about a replay's mods (both clients). */
+export interface ModProfile {
+  /** Legacy bitmask as written in the .osr header. */
+  mask: number;
+  /** Playback rate (DT/NC 1.5, HT/DC 0.75, or a lazer custom speed). */
+  rate: number;
+  /** Playfield reflections to undo on the cursor (HR: y; lazer Mirror: x, y or both). */
+  flipX: boolean;
+  flipY: boolean;
+  /** lazer Difficulty Adjust overrides of the map's base values. */
+  difficulty: { cs?: number; ar?: number; od?: number; hp?: number };
+  rules: JudgeRules;
+  /** Mods whose effect the simulation does not reproduce (positions / timing / input altered). */
+  unsupported: string[];
+}
+
 /** Beatmap metadata shown in the browser; from osu!.db, or derived from a parsed .osu (nulls when unknown). */
 export interface BeatmapInfo {
   md5: string;
@@ -205,6 +251,7 @@ export interface ReplayHeader {
 export interface SimulatedCounts { c300: number; c100: number; c50: number; cMiss: number; sliderBreaks: number }
 
 export interface ReplayAnalysis {
+  rules: JudgeRules;
   effective: EffectiveDifficulty;
   keyPresses: KeyPress[];
   judgments: Judgment[];
@@ -218,6 +265,8 @@ export interface Replay {
   /** Only for checking an already loaded file on browsers without change events. */
   localStamp?: { size: number; lastModified: number };
   source: 'demo' | 'file';
+  /** Client that wrote the replay (lazer: game version ≥ 30000000). */
+  client: GameClient;
   fileName: string;
   beatmapMd5: string;
   replayMd5: string;
@@ -226,6 +275,9 @@ export interface Replay {
   gameVersion: number;
   mods: number;
   modNames: string[];
+  modProfile: ModProfile;
+  /** lazer score details (mods with settings, full statistics, rank); null for stable replays. */
+  lazer: LazerScoreInfo | null;
   playedAt: number | null;
   header: ReplayHeader;
   /** Frames in beatmap coordinates (HR already flipped back). null = trajectory unavailable. */

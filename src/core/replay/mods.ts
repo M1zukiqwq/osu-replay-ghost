@@ -1,3 +1,5 @@
+import type { JudgeRules, ModProfile } from '../types';
+
 export const MOD = {
   NF: 1,
   EZ: 2,
@@ -51,4 +53,30 @@ export function decodeMods(mask: number): string[] {
 
 export function modsLabel(names: string[]): string {
   return names.length ? '+' + names.join('') : 'NM';
+}
+
+export const STABLE_RULES: JudgeRules = Object.freeze({ client: 'stable', sliderHeadAccuracy: false, classicNoteLock: true });
+
+export function rateFromMask(mask: number): number {
+  if (mask & (MOD.DT | MOD.NC)) return 1.5;
+  if (mask & MOD.HT) return 0.75;
+  return 1;
+}
+
+/** stable: everything follows from the legacy bitmask. */
+export function profileFromMask(mask: number): ModProfile {
+  return {
+    mask,
+    rate: rateFromMask(mask),
+    flipX: false,
+    flipY: (mask & MOD.HR) !== 0,
+    difficulty: {},
+    rules: STABLE_RULES,
+    unsupported: [],
+  };
+}
+
+/** Accepts a bare bitmask (stable, demo data) or a full profile. */
+export function toProfile(mods: number | ModProfile): ModProfile {
+  return typeof mods === 'number' ? profileFromMask(mods) : mods;
 }

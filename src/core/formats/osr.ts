@@ -1,8 +1,9 @@
 import { BinaryReader } from '../binary/reader';
 import { BinaryWriter } from '../binary/writer';
 import { lzmaCompress, lzmaDecompress } from '../lzma';
+import { FIRST_LAZER_VERSION, LAZER_SCORE_INFO_VERSION, lazerScoreInfoJson, parseLazerScoreInfo } from '../replay/lazer';
 import { MOD } from '../replay/mods';
-import type { RawFrame } from '../types';
+import type { LazerScoreInfo, RawFrame } from '../types';
 
 export const SEED_FRAME_W = -12345;
 export const SEED_FRAME_MIN_VERSION = 20130319;
@@ -28,9 +29,20 @@ export interface OsrHeader {
   /** Unix ms converted from Windows ticks; null when the field is zero. */
   playedAt: number | null;
   onlineScoreId: bigint | null;
+  /** lazer's score details (version ≥ 30000001); null for stable files or when the blob is unreadable. */
+  lazer?: LazerScoreInfo | null;
 }
 
 export interface OsrFile { header: OsrHeader; compressed: Uint8Array }
+
+/** Decodes lazer's trailing LZMA + JSON blob; a damaged blob only loses the extra details. */
+function readLazerBlob(bytes: Uint8Array): LazerScoreInfo | null {
+  try {
+    return parseLazerScoreInfo(JSON.parse(new TextDecoder('utf-8').decode(lzmaDecompress(bytes))));
+  } catch {
+    return null;
+  }
+}
 
 export function ticksToUnixMs(ticks: bigint): number | null {
   if (ticks <= 0n) return null;
@@ -64,12 +76,19 @@ export function parseOsr(bytes: Uint8Array): OsrFile {
   const compressedLen = r.i32('压缩数据长度');
   const compressed = compressedLen > 0 ? r.take(compressedLen, '回放帧数据') : new Uint8Array(0);
   const onlineScoreId = r.remaining >= 8 ? r.i64('在线成绩 ID') : null;
-  if (mods & MOD.TP && r.remaining >= 8) r.f64('Target Practice 准确率');
+  let lazer: LazerScoreInfo | null = null;
+  if (gameVersion >= FIRST_LAZER_VERSION) {
+    // lazer never writes the Target Practice double; its score details follow as a length-prefixed blob.
+    if (gameVersion >= LAZER_SCORE_INFO_VERSION && r.remaining >= 4) {
+      const len = r.i32('lazer 成绩信息长度');
+      if (len > 0 && len <= r.remaining) lazer = readLazerBlob(r.take(len, 'lazer 成绩信息'));
+    }
+  } else if (mods & MOD.TP && r.remaining >= 8) r.f64('Target Practice 准确率');
   return {
     header: {
       mode, gameVersion, beatmapMd5, playerName, replayMd5,
       count300, count100, count50, countGeki, countKatu, countMiss,
-      totalScore, maxCombo, perfect, mods, lifeBar, playedAt, onlineScoreId,
+      totalScore, maxCombo, perfect, mods, lifeBar, playedAt, onlineScoreId, lazer,
     },
     compressed,
   };
@@ -95,6 +114,30 @@ export function peekOsrHeader(bytes: Uint8Array): OsrPeek | null {
       // name cut off by the peek window
     }
     return { mode, gameVersion, beatmapMd5, playerName };
+  } catch {
+    return null;
+  }
+}
+
+export interface OsrSummary extends OsrPeek { replayMd5: string; mods: number; totalScore: number; playedAt: number | null }
+
+/** Header fields up to the timestamp, without touching the frame data or lazer's blob; null when unreadable. */
+export function readOsrSummary(bytes: Uint8Array): OsrSummary | null {
+  const r = new BinaryReader(bytes);
+  try {
+    const mode = r.u8();
+    const gameVersion = r.i32();
+    const beatmapMd5 = r.string().toLowerCase();
+    if (!/^[0-9a-f]{32}$/.test(beatmapMd5)) return null;
+    const playerName = r.string();
+    const replayMd5 = r.string().toLowerCase();
+    r.skip(12);
+    const totalScore = r.i32();
+    r.skip(3);
+    const mods = r.i32();
+    r.string();
+    const playedAt = ticksToUnixMs(r.i64());
+    return { mode, gameVersion, beatmapMd5, playerName, replayMd5, mods, totalScore, playedAt };
   } catch {
     return null;
   }
@@ -148,5 +191,9 @@ export function writeOsr(header: OsrHeader, frames: RawFrame[], seed = 0): Uint8
   w.i64(header.playedAt === null ? 0n : unixMsToTicks(header.playedAt));
   w.i32(compressed.length).bytes(compressed);
   w.i64(header.onlineScoreId ?? 0n);
+  if (header.gameVersion >= LAZER_SCORE_INFO_VERSION && header.lazer) {
+    const blob = lzmaCompress(new TextEncoder().encode(lazerScoreInfoJson(header.lazer)));
+    w.i32(blob.length).bytes(blob);
+  }
   return w.finish();
 }

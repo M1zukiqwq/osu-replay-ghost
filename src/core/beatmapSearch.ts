@@ -103,16 +103,30 @@ export class SearchIndex {
   private bySet = new Map<number, BeatmapInfo[]>();
 
   constructor(entries: Iterable<BeatmapInfo> = []) {
-    for (const e of entries) if (e.md5 && e.mode === 0) this.maps.set(e.md5, e);
-    const add = (index: Map<number, BeatmapInfo[]>, id: number | null, e: BeatmapInfo) => {
+    this.add(entries);
+  }
+
+  get size() {
+    return this.maps.size;
+  }
+
+  /** Adds (or replaces) entries; used when the lazer file store is indexed incrementally. */
+  add(entries: Iterable<BeatmapInfo>) {
+    const put = (index: Map<number, BeatmapInfo[]>, id: number | null, e: BeatmapInfo) => {
       if (id === null) return;
       const bucket = index.get(id);
-      if (bucket) bucket.push(e);
-      else index.set(id, [e]);
+      if (!bucket) index.set(id, [e]);
+      else {
+        const at = bucket.findIndex((x) => x.md5 === e.md5);
+        if (at >= 0) bucket[at] = e;
+        else bucket.push(e);
+      }
     };
-    for (const e of this.maps.values()) {
-      add(this.byId, e.beatmapId, e);
-      add(this.bySet, e.beatmapSetId, e);
+    for (const e of entries) {
+      if (!e.md5 || e.mode !== 0) continue;
+      this.maps.set(e.md5, e);
+      put(this.byId, e.beatmapId, e);
+      put(this.bySet, e.beatmapSetId, e);
     }
   }
 

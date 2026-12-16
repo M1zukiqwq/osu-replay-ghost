@@ -40,12 +40,21 @@ export class ReplayIndex {
     if (this.md5ByName.has(name)) return null;
     const parsed = parseDataRName(name);
     if (!parsed) return null;
-    let names = this.byMd5.get(parsed.md5);
-    if (!names) this.byMd5.set(parsed.md5, (names = new Map()));
-    names.set(name, parsed.playedAt);
-    this.md5ByName.set(name, parsed.md5);
+    return this.addReplay(name, parsed.md5, parsed.playedAt);
+  }
+
+  /**
+   * Indexes a replay whose beatmap is already known (lazer store files, keyed by content hash). Shares the
+   * Data/r table: both are "the local scores" that feed the recent list. Returns the md5, or null if known.
+   */
+  addReplay(name: string, md5: string, playedAt: number | null): string | null {
+    if (this.md5ByName.has(name)) return null;
+    let names = this.byMd5.get(md5);
+    if (!names) this.byMd5.set(md5, (names = new Map()));
+    names.set(name, playedAt);
+    this.md5ByName.set(name, md5);
     this.recentCache = null;
-    return parsed.md5;
+    return md5;
   }
 
   removeDataR(name: string): void {

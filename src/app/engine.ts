@@ -3,15 +3,18 @@ import type { SearchResult } from '../core/beatmapSearch';
 import type { ParseOsuOptions } from '../core/formats/osu';
 import type { SynthConfig } from '../core/demo/synthetic';
 import type { OsuDbIndex } from '../core/formats/osudb';
-import type { Beatmap, BeatmapInfo, Frame, ReplayAnalysis } from '../core/types';
+import type { LazerRecord } from '../core/lazerFiles';
+import type { Beatmap, BeatmapInfo, Frame, ModProfile, ReplayAnalysis } from '../core/types';
 
 export interface Engine {
   decodeReplay(bytes: Uint8Array, map?: Beatmap): Promise<DecodedScore>;
   parseOsu(bytes: Uint8Array, options: ParseOsuOptions): Promise<Beatmap>;
   search(query: string, limit: number, extra: BeatmapInfo[]): Promise<SearchResult>;
   resetSearch(): Promise<void>;
-  analyze(beatmap: Beatmap, frames: Frame[], mods: number): Promise<ReplayAnalysis>;
+  analyze(beatmap: Beatmap, frames: Frame[], mods: number | ModProfile): Promise<ReplayAnalysis>;
   parseOsuDb(bytes: Uint8Array): Promise<OsuDbIndex>;
+  addSearchEntries(entries: BeatmapInfo[]): Promise<void>;
+  classifyLazerFiles(batch: { hash: string; file: Blob }[]): Promise<LazerRecord[]>;
   synthesize(beatmap: Beatmap, cfg: SynthConfig): Promise<SynthResult>;
   hashFiles(files: { path: string; file: Blob }[], onProgress?: (done: number, total: number) => void): Promise<HashedFile[]>;
 }
@@ -26,6 +29,8 @@ export function createDirectEngine(): Engine {
     resetSearch: async () => engineOps.resetSearch(),
     analyze: async (m, f, mods) => engineOps.analyze(m, f, mods),
     parseOsuDb: async (b) => engineOps.parseOsuDb(b),
+    addSearchEntries: async (e) => engineOps.addSearchEntries(e),
+    classifyLazerFiles: (batch) => engineOps.classifyLazerFiles(batch),
     synthesize: async (m, c) => engineOps.synthesize(m, c),
     hashFiles: (files, p) => engineOps.hashFiles(files, p),
   };
@@ -84,6 +89,8 @@ export function createWorkerEngine(): Engine {
     resetSearch: () => call('resetSearch', []),
     analyze: (m, f, mods) => call('analyze', [m, f, mods]),
     parseOsuDb: (b) => call('parseOsuDb', [b]),
+    addSearchEntries: (e) => call('addSearchEntries', [e]),
+    classifyLazerFiles: (batch) => call('classifyLazerFiles', [batch]),
     synthesize: (m, c) => call('synthesize', [m, c]),
     hashFiles: (files, p) => call('hashFiles', [files], p),
   };

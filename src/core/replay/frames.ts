@@ -1,5 +1,5 @@
-import type { Frame, RawFrame, Vec2 } from '../types';
-import { MOD } from './mods';
+import type { Frame, ModProfile, RawFrame, Vec2 } from '../types';
+import { toProfile } from './mods';
 
 export const PLAYFIELD_W = 512;
 export const PLAYFIELD_H = 384;
@@ -9,10 +9,10 @@ export const K2_MASK = 10;
 /**
  * Converts raw .osr frames into timed frames in beatmap coordinates:
  * accumulates w, drops stable's two (256,-500) placeholder frames and negative-delta frames,
- * keeps time monotonic, flips y for HR, and computes velocity (px/ms).
+ * keeps time monotonic, undoes playfield flips (HR: y; lazer Mirror: x and/or y), and computes velocity (px/ms).
  */
-export function buildFrames(raw: RawFrame[], mods: number): Frame[] {
-  const flip = (mods & MOD.HR) !== 0;
+export function buildFrames(raw: RawFrame[], mods: number | ModProfile): Frame[] {
+  const { flipX, flipY: flip } = toProfile(mods);
   const frames: Frame[] = [];
   let time = 0;
   let lastTime = -Infinity;
@@ -22,21 +22,22 @@ export function buildFrames(raw: RawFrame[], mods: number): Frame[] {
     time += r.w;
     if (i < 2 && r.x === 256 && r.y === -500) continue;
     if (r.w < 0 || time < 0 || time < lastTime) continue;
+    const x = flipX ? PLAYFIELD_W - r.x : r.x;
     const y = flip ? PLAYFIELD_H - r.y : r.y;
     const prev = frames[frames.length - 1];
     if (prev) {
       const dt = time - prev.time;
-      if (dt > 0) velocity = Math.hypot(r.x - prev.x, y - prev.y) / dt;
+      if (dt > 0) velocity = Math.hypot(x - prev.x, y - prev.y) / dt;
     }
-    frames.push({ time, x: r.x, y, keys: r.z, k1: (r.z & K1_MASK) !== 0, k2: (r.z & K2_MASK) !== 0, velocity });
+    frames.push({ time, x, y, keys: r.z, k1: (r.z & K1_MASK) !== 0, k2: (r.z & K2_MASK) !== 0, velocity });
     lastTime = time;
   }
   return frames;
 }
 
 /** Inverse of buildFrames (used for export): frames → raw w|x|y|z in screen coordinates. */
-export function framesToRaw(frames: Frame[], mods: number, withPlaceholders = true): RawFrame[] {
-  const flip = (mods & MOD.HR) !== 0;
+export function framesToRaw(frames: Frame[], mods: number | ModProfile, withPlaceholders = true): RawFrame[] {
+  const { flipX, flipY: flip } = toProfile(mods);
   const out: RawFrame[] = [];
   let prevTime = 0;
   if (withPlaceholders) {
@@ -44,7 +45,7 @@ export function framesToRaw(frames: Frame[], mods: number, withPlaceholders = tr
     prevTime = -1;
   }
   for (const f of frames) {
-    out.push({ w: f.time - prevTime, x: f.x, y: flip ? PLAYFIELD_H - f.y : f.y, z: f.keys });
+    out.push({ w: f.time - prevTime, x: flipX ? PLAYFIELD_W - f.x : f.x, y: flip ? PLAYFIELD_H - f.y : f.y, z: f.keys });
     prevTime = f.time;
   }
   return out;

@@ -119,6 +119,14 @@ export async function startApp(): Promise<void> {
     },
     loadMore: () => void preview.loadMore(),
     localCount: (md5) => (watcher.hasSource ? watcher.countFor(md5) : null),
+    rebuildLazerIndex: () => void (async () => {
+      // Rebinding drops the previewed map's local replays; reopen it once the store is indexed again.
+      const key = state.activeKey && state.preview.key === state.activeKey ? state.activeKey : null;
+      await watcher.rebuildLazerIndex();
+      if (key && state.watcher.status === 'bound' && state.watcher.client === 'lazer' && watcher.countFor(key) > 0) {
+        await preview.open(key);
+      }
+    })(),
   });
   bindSlicePanel();
   bindRangeSelection();

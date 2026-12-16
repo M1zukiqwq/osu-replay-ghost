@@ -1,6 +1,7 @@
 import { peekOsrHeader, type OsrHeader } from '../core/formats/osr';
 import type { DecodedReplay } from '../core/replay/decode';
 import { toReplayHeader } from '../core/replay/decode';
+import { lazerModNames } from '../core/replay/lazer';
 import { decodeMods } from '../core/replay/mods';
 import type { Beatmap, Replay } from '../core/types';
 import { addBeatmaps, addPending, addReplays, logImport, removeLocalReplays, removePending, setActiveBeatmap, updateWatcher } from './actions';
@@ -32,8 +33,11 @@ export function replayFromDecoded(dec: DecodedReplay, fileName: string): Replay 
     playerName: h.playerName,
     mode: h.mode,
     gameVersion: h.gameVersion,
-    mods: h.mods,
-    modNames: decodeMods(h.mods),
+    client: dec.client,
+    mods: dec.profile.mask,
+    modNames: dec.client === 'lazer' && h.lazer?.mods.length ? lazerModNames(h.lazer.mods) : decodeMods(h.mods),
+    modProfile: dec.profile,
+    lazer: h.lazer ?? null,
     playedAt: h.playedAt,
     header: toReplayHeader(h),
     frames: dec.frames,
@@ -190,7 +194,7 @@ async function doImport(files: File[], ctx: ImportContext, origin: string, opts:
         record(f, 'pending', `缺少谱面（MD5 ${h.beatmapMd5}）${error ? '：' + error : '，请导入对应的 .osu'}`);
         continue;
       }
-      if (rep.frames) rep.analysis = dec.analysis ?? await ctx.engine.analyze(beatmap, rep.frames, rep.mods);
+      if (rep.frames) rep.analysis = dec.analysis ?? await ctx.engine.analyze(beatmap, rep.frames, rep.modProfile);
       keys.set(key, localKey);
       resolved.push(rep);
       record(f, 'ok', rep.decodeError ? `已导入结算信息，${rep.decodeError}（无轨迹数据）` : `${h.playerName} · ${beatmap.title} [${beatmap.version}]`);
@@ -207,7 +211,7 @@ async function doImport(files: File[], ctx: ImportContext, origin: string, opts:
       : batchMaps.find((b) => b.md5 === rep.beatmapMd5);
     if (!map || map.mode !== 0) continue;
     try {
-      if (rep.frames) rep.analysis = await ctx.engine.analyze(map, rep.frames, rep.mods);
+      if (rep.frames) rep.analysis = await ctx.engine.analyze(map, rep.frames, rep.modProfile);
       resolved.push(rep);
       attachedIds.add(rep.id);
       items.push({ fileName: rep.fileName, status: 'ok', detail: `待匹配回放已挂到谱面 ${map.title} [${map.version}]` });
@@ -260,7 +264,7 @@ async function doResolvePending(ctx: ImportContext, current: () => boolean, only
     if (only && rep.beatmapMd5 !== only) continue;
     const { beatmap } = await resolve(rep.beatmapMd5);
     if (!beatmap || beatmap.mode !== 0) continue;
-    const analysis = rep.frames ? await ctx.engine.analyze(beatmap, rep.frames, rep.mods) : null;
+    const analysis = rep.frames ? await ctx.engine.analyze(beatmap, rep.frames, rep.modProfile) : null;
     resolved.push({ ...rep, analysis });
     ids.add(rep.id);
   }

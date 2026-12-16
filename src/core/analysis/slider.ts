@@ -18,7 +18,7 @@ export interface SliderCheckpoint { kind: SliderCheckKind; ordinal: number; time
  * ticks are placed from the path start every `tickDistance`, none closer than 10 ms of travel to a span end,
  * and the same path positions are reused on reversed spans.
  */
-export function sliderCheckpoints(obj: HitObject): SliderCheckpoint[] {
+export function sliderCheckpoints(obj: HitObject, lazerTail = false): SliderCheckpoint[] {
   const s = obj.slider;
   if (!s) return [];
   const total = s.cumulative[s.cumulative.length - 1];
@@ -51,7 +51,10 @@ export function sliderCheckpoints(obj: HitObject): SliderCheckpoint[] {
   }
 
   const duration = s.slides * span;
-  const tailTime = Math.max(obj.time + duration / 2, obj.time + duration - LEGACY_TAIL_OFFSET_MS);
+  // lazer places the tail at the real end and judges it inside a leniency window (see judgeSliderChecks).
+  const tailTime = lazerTail
+    ? obj.time + duration
+    : Math.max(obj.time + duration / 2, obj.time + duration - LEGACY_TAIL_OFFSET_MS);
   out.push({ kind: 'tail', ordinal: 1, time: tailTime, pos: at(tailTime) });
   // The early tail check can precede a last tick that sits within 36 ms of the end.
   return out.sort((a, b) => a.time - b.time);
@@ -71,9 +74,12 @@ const px = (v: number) => `${v.toFixed(1)} px`;
  * radius, and continues while a key stays held and the cursor stays within 2.4 × radius of the ball.
  * The state is updated at every replay frame and at each checkpoint (position interpolated, keys from
  * the last frame, as in sampleCursor). O(frames in the slider + checkpoints).
+ *
+ * `lazerTail` uses lazer's SliderInputManager rule instead: once every tick / repeat is judged, the tail counts
+ * as hit if the follow circle is tracking at any moment from 36 ms before the end up to the end.
  */
-export function judgeSliderChecks(obj: HitObject, frames: Frame[], radius: number): SliderCheck[] {
-  const points = sliderCheckpoints(obj);
+export function judgeSliderChecks(obj: HitObject, frames: Frame[], radius: number, lazerTail = false): SliderCheck[] {
+  const points = sliderCheckpoints(obj, lazerTail);
   const follow = radius * FOLLOW_RADIUS_SCALE;
   let tracking = false;
 
@@ -90,9 +96,30 @@ export function judgeSliderChecks(obj: HitObject, frames: Frame[], radius: numbe
   step(obj.time);
   let fi = lowerBoundFrames(frames, obj.time);
   const checks: SliderCheck[] = [];
+  let prevTime = obj.time;
   for (const p of points) {
-    while (fi < frames.length && frames[fi].time < p.time) step(frames[fi++].time);
-    const s = step(p.time);
+    let time = p.time;
+    let pos = p.pos;
+    let s: ReturnType<typeof step>;
+    if (lazerTail && p.kind === 'tail') {
+      const open = Math.max(obj.time, prevTime, p.time - LEGACY_TAIL_OFFSET_MS);
+      while (fi < frames.length && frames[fi].time < open) step(frames[fi++].time);
+      s = step(open);
+      time = open;
+      while (!tracking && fi < frames.length && frames[fi].time < p.time) {
+        time = frames[fi++].time;
+        s = step(time);
+      }
+      if (!tracking) {
+        time = p.time;
+        s = step(time);
+      }
+      if (time !== p.time) pos = objectPositionAt(obj, time);
+    } else {
+      while (fi < frames.length && frames[fi].time < p.time) step(frames[fi++].time);
+      s = step(p.time);
+    }
+    prevTime = time;
     let cause: SliderDropCause | null = null;
     let reason = '';
     if (!tracking) {
@@ -112,8 +139,8 @@ export function judgeSliderChecks(obj: HitObject, frames: Frame[], radius: numbe
       }
     }
     checks.push({
-      kind: p.kind, ordinal: p.ordinal, time: p.time, x: p.pos.x, y: p.pos.y,
-      cursorX: s.cur?.x ?? p.pos.x, cursorY: s.cur?.y ?? p.pos.y, hit: tracking, cause, reason,
+      kind: p.kind, ordinal: p.ordinal, time, x: pos.x, y: pos.y,
+      cursorX: s.cur?.x ?? pos.x, cursorY: s.cur?.y ?? pos.y, hit: tracking, cause, reason,
     });
   }
   return checks;

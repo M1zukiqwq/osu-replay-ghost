@@ -16,7 +16,7 @@ scope.onmessage = async (e: MessageEvent<Request>) => {
         scope.postMessage({ id, progress: { done, total } }),
       );
     } else {
-      result = (engineOps[op] as (...a: unknown[]) => unknown)(...args);
+      result = await (engineOps[op] as (...a: unknown[]) => unknown)(...args);
     }
     scope.postMessage({ id, ok: true, result });
   } catch (err) {

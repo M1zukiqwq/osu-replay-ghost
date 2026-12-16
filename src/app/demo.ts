@@ -3,7 +3,7 @@ import { DEMO_MAPS, DEMO_REPLAYS, demoOsuText, liveRunConfig } from '../core/dem
 import type { SynthConfig } from '../core/demo/synthetic';
 import { parseOsu } from '../core/formats/osu';
 import { headerAccuracy } from '../core/replay/decode';
-import { decodeMods } from '../core/replay/mods';
+import { decodeMods, profileFromMask } from '../core/replay/mods';
 import type { Beatmap, Judgment, Replay } from '../core/types';
 import { addBeatmaps, addReplays, jumpToWorstSlice, seek, selectSlice, setActiveBeatmap, setPrimary, toggleReplay } from './actions';
 import type { Engine } from './engine';
@@ -36,8 +36,11 @@ async function synthesizeReplay(
     playerName: meta.playerName,
     mode: 0,
     gameVersion: 20250107,
+    client: 'stable',
     mods: cfg.mods,
     modNames: decodeMods(cfg.mods),
+    modProfile: profileFromMask(cfg.mods),
+    lazer: null,
     playedAt: meta.playedAt,
     header: {
       count300: s.c300, count100: s.c100, count50: s.c50, countGeki: 0, countKatu: 0, countMiss: s.cMiss,

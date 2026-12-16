@@ -21,6 +21,7 @@
     "typecheck": "tsc --noEmit",
     "fixtures": "node scripts/fixtures.mjs",
     "smoke": "vite build && node scripts/smoke.mjs",
+    "e2e:lazer": "node scripts/lazer-e2e.mjs",
     "perf": "vite build && node scripts/perf.mjs",
     "screenshot": "vite build && node scripts/screenshot.mjs"
   },

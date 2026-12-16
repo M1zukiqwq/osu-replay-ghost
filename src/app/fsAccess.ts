@@ -84,13 +84,19 @@ export function hasFsObserver(): boolean {
   return typeof (globalThis as { FileSystemObserver?: unknown }).FileSystemObserver === 'function';
 }
 
-/** Observes one directory (non-recursive); null when the API is missing or refuses the directory. */
-export async function observeDir(dir: DirHandle, onChange: (records: FsChangeRecord[]) => void): Promise<FsObserver | null> {
+/**
+ * Observes one directory (recursively for lazer's nested file store); null when the API is missing or
+ * refuses the directory.
+ */
+export async function observeDir(
+  dir: DirHandle, onChange: (records: FsChangeRecord[]) => void, recursive = false,
+): Promise<FsObserver | null> {
   const Ctor = (globalThis as { FileSystemObserver?: FsObserverCtor }).FileSystemObserver;
   if (typeof Ctor !== 'function') return null;
   try {
     const obs = new Ctor(onChange);
-    await obs.observe(dir);
+    if (recursive) await obs.observe(dir, { recursive: true });
+    else await obs.observe(dir);
     return obs;
   } catch {
     return null;

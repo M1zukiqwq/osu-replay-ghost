@@ -4,7 +4,8 @@ import type { Beatmap, BeatmapInfo } from '../core/types';
 import type { Engine } from './engine';
 import { getDir, getFileIn, type DirHandle } from './fsAccess';
 
-export interface BeatmapLocation { folder: string; fileName: string; modifiedAt: number | null }
+/** For lazer maps `fileName` is the content hash (folder unused) and `label` the readable .osu name. */
+export interface BeatmapLocation { folder: string; fileName: string; modifiedAt: number | null; label?: string }
 
 export interface OsuFileRef { path: string; file: Blob }
 
@@ -129,6 +130,32 @@ export class Library {
     return n;
   }
 
+  /** Starts an empty catalog that lazer's file store fills incrementally while it is indexed. */
+  beginLazerCatalog(engine?: Engine): void {
+    this.revision++;
+    this.searchEngine = engine;
+    this.fallbackIndex = engine ? undefined : new SearchIndex();
+    this.index.clear();
+    this.infos = new Map(this.supplemental);
+    this.knownFolders.clear();
+    this.dbLoaded = true;
+  }
+
+  /** Adds beatmaps found in lazer's file store (they become resolvable and searchable). */
+  addLazerBeatmaps(items: { hash: string; info: BeatmapInfo }[]): void {
+    if (!items.length) return;
+    const infos: BeatmapInfo[] = [];
+    for (const { hash, info } of items) {
+      if (!info.md5) continue;
+      const label = `${info.artist || '?'} - ${info.title || '?'} (${info.creator || '?'}) [${info.version || '?'}].osu`;
+      this.index.set(info.md5, { folder: '', fileName: hash, modifiedAt: null, label });
+      this.infos.set(info.md5, info);
+      infos.push(info);
+    }
+    if (this.searchEngine) void this.searchEngine.addSearchEntries(infos);
+    else this.fallbackIndex?.add(infos);
+  }
+
   addScanResults(results: { path: string; md5: string }[]): void {
     for (const r of results) {
       const parts = splitPath(r.path);
@@ -170,7 +197,7 @@ export class Library {
     try {
       const file = await this.songs.read(loc.folder, loc.fileName);
       const beatmap = await engine.parseOsu(new Uint8Array(await file.arrayBuffer()), {
-        fileName: loc.fileName,
+        fileName: loc.label ?? loc.fileName,
         source: 'library',
         modifiedAt: loc.modifiedAt,
       });
@@ -179,7 +206,8 @@ export class Library {
       this.remember(beatmap);
       return { beatmap };
     } catch (e) {
-      return { error: `读取 ${loc.folder}/${loc.fileName} 失败：${(e as Error).message}` };
+      const where = loc.label ? `lazer 文件 ${loc.fileName.slice(0, 12)}…（${loc.label}）` : `${loc.folder}/${loc.fileName}`;
+      return { error: `读取 ${where} 失败：${(e as Error).message}` };
     }
   }
 
