@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDirectEngine } from '../src/app/engine';
 import type { DirHandle, FileHandle, FsChangeRecord } from '../src/app/fsAccess';
-import type { ImportContext } from '../src/app/importer';
+import { importFiles, type ImportContext } from '../src/app/importer';
 import { Library } from '../src/app/library';
 import { KEEP_TRANSIENT, Preview, type PreviewImportKind } from '../src/app/preview';
 import { ReplayIndex } from '../src/app/replayIndex';
 import { getActiveGroup, getPrimaryReplay, resetState, state } from '../src/app/state';
 import { SETTLE_MS, Watcher } from '../src/app/watcher';
 import { md5Text } from '../src/core/binary/md5';
-import { beatmapInfoFrom, parseSearchQuery, searchBeatmaps } from '../src/core/beatmapSearch';
+import { beatmapInfoFrom, parseSearchQuery, searchBeatmaps, SearchIndex } from '../src/core/beatmapSearch';
 import { decodeOsrFrames, parseOsr, peekOsrHeader, writeOsr } from '../src/core/formats/osr';
 import { parseOsu } from '../src/core/formats/osu';
 import { parseDataRName, replayStampToUnixMs } from '../src/core/formats/replayFiles';
@@ -76,6 +76,16 @@ describe('beatmap search', () => {
     expect(ids('nothing')).toEqual([]);
   });
 
+  it('indexes IDs, links and hashes, de-duplicates loaded maps and counts beyond the limit', () => {
+    const index = new SearchIndex([...catalog, catalog[0]]);
+    const manual = info('5'.repeat(32), { beatmapId: 7, beatmapSetId: 7, title: 'Freedom', lastPlayedAt: 10 });
+    for (const q of ['7', 'b:7', 's:7', 'https://osu.ppy.sh/beatmapsets/7#osu/100', 'freedom', 'xi', catalog[1].md5, manual.md5]) {
+      for (const limit of [0, 1, 10]) {
+        expect(index.search(q, limit, [catalog[1], manual])).toEqual(searchBeatmaps([...catalog, manual], parseSearchQuery(q), limit));
+      }
+    }
+  });
+
   it('reports the total beyond the display limit', () => {
     const r = searchBeatmaps(catalog, parseSearchQuery('freedom'), 1);
     expect(r.items).toHaveLength(1);
@@ -103,6 +113,11 @@ describe('replay index', () => {
     expect(idx.exportedFor(a)).toEqual(['x.osr']);
     expect(idx.countFor(a)).toBe(2);
     expect(idx.syncExportedNames(['x.osr', 'z.osr'])).toEqual(['z.osr']);
+    idx.setExported('x.osr', b);
+    expect(idx.countFor(a)).toBe(1);
+    expect(idx.exportedFor(b)).toEqual(['x.osr']);
+    idx.syncExportedNames([]);
+    expect(idx.countFor(b)).toBe(0);
   });
 });
 
@@ -225,6 +240,124 @@ describe('beatmap browser and on-demand replay preview', () => {
     expect(getActiveGroup()!.replays).toHaveLength(3);
     expect(state.selectedIds.size).toBeLessThanOrEqual(2);
     expect(getPrimaryReplay()!.playerName).toBe('NewPlayer');
+  });
+
+  it('drops a delayed database read when the user already switched folders', async () => {
+    const watcher = new Watcher(ctx);
+    const { root } = osuFolder();
+    const db = new File([fixture('osudb_20250107.db') as BlobPart], 'osu!.db');
+    root.children.set(db.name, db);
+    let release!: () => void;
+    let started!: () => void;
+    const reading = new Promise<void>(resolve => { started = resolve; });
+    const delayed = new Promise<void>(resolve => { release = resolve; });
+    const read = db.arrayBuffer.bind(db);
+    vi.spyOn(db, 'arrayBuffer').mockImplementation(async () => {
+      started();
+      await delayed;
+      return read();
+    });
+    const first = watcher.bindHandle(root);
+    await reading;
+    await watcher.bindHandle(new FakeDir('empty'));
+    release();
+    await first;
+    expect(state.watcher).toMatchObject({ rootName: 'empty', dbEntries: null, localReplays: 0, songsAvailable: false });
+    expect(ctx.library.size).toBe(0);
+    expect(ctx.library.songs).toBeNull();
+    expect(await watcher.localReplayFiles(FIXTURE_MD5)).toEqual([]);
+  });
+
+  it('rejects a replay whose header belongs to a different map than its file name', async () => {
+    const { root, dataR } = osuFolder();
+    dataR.put(dataRName(FIXTURE_MD5, MS_2024), fixture('replay_missing_map.osr'));
+    const watcher = new Watcher(ctx);
+    const preview = new Preview(ctx, watcher, () => {});
+    await watcher.bindHandle(root);
+    await preview.open(FIXTURE_MD5);
+    expect(state.preview).toMatchObject({ failed: 1, loaded: 1 });
+    expect(state.pending).toHaveLength(0);
+    expect(state.activeKey).toBe(FIXTURE_MD5);
+  });
+
+  it('attaches pending manual replays when discovery finds a new Songs folder', async () => {
+    const { root } = osuFolder();
+    const watcher = new Watcher(ctx);
+    const preview = new Preview(ctx, watcher, () => {});
+    await importFiles([new File([fixture('replay_nm.osr') as BlobPart], 'manual.osr')], ctx, 'test');
+    await watcher.bindHandle(root);
+    expect(state.pending).toHaveLength(1);
+    await preview.open(FIXTURE_MD5);
+    expect(state.pending).toHaveLength(0);
+    expect(getActiveGroup()!.replays).toHaveLength(2);
+    expect(getActiveGroup()!.transient).toBe(false);
+  });
+
+  it('skips failed files during paging and retries on reopen', async () => {
+    const { root, dataR } = osuFolder();
+    for (let i=1; i<=30; i++) dataR.put(dataRName(FIXTURE_MD5, MS_2024+i), fixture('replay_truncated.osr'));
+    const watcher = new Watcher(ctx);
+    const preview = new Preview(ctx, watcher, () => {});
+    await watcher.bindHandle(root);
+    await preview.open(FIXTURE_MD5);
+    expect(state.preview).toMatchObject({loaded:0, failed:30});
+    await preview.loadMore();
+    expect(getActiveGroup()!.replays).toHaveLength(2);
+    dataR.put(dataRName(FIXTURE_MD5, MS_2024+1), replayAs('Fixed'));
+    await preview.open(FIXTURE_MD5);
+    expect(getActiveGroup()!.replays).toHaveLength(3);
+  });
+
+  it('a delayed live read never switches back to an old selection', async () => {
+    const { root } = osuFolder();
+    const watcher = new Watcher(ctx);
+    const preview = new Preview(ctx, watcher, () => {});
+    await watcher.bindHandle(root);
+    await preview.open(FIXTURE_MD5);
+    const other = osuText({ title: 'Other', objects: ['100,100,1000,1,0'] });
+    root.dir('Songs').dir('other').put('other.osu', other);
+    let finish!: (f: File) => void;
+    const waiting = watcher.onActiveMapFiles!(FIXTURE_MD5, [{key:'data/x.osr',name:'x.osr',dir:'data',playedAt:null,
+      getFile: () => new Promise<File>(r => { finish = r; })}]);
+    const key = md5Text(other);
+    await preview.open(key);
+    finish(new File([replayAs('Late') as BlobPart],'x.osr'));
+    await waiting;
+    expect(state.activeKey).toBe(key);
+  });
+
+  it('refreshes same-name replays and clears directory-specific state on rebind', async () => {
+    const { root, dataR } = osuFolder();
+    const watcher = new Watcher(ctx);
+    const preview = new Preview(ctx, watcher, () => {});
+    await watcher.bindHandle(root);
+    await preview.open(FIXTURE_MD5);
+    const name = dataRName(FIXTURE_MD5,MS_2024);
+    dataR.put(name,replayAs('Replacement'));
+    await watcher.onActiveMapFiles!(FIXTURE_MD5, (await watcher.localReplayFiles(FIXTURE_MD5)).filter(r=>r.name===name));
+    expect(getPrimaryReplay()?.playerName).toBe('Replacement');
+    expect(getActiveGroup()!.replays).toHaveLength(2);
+    await watcher.bindHandle(new FakeDir('B'));
+    expect(ctx.library.size).toBe(0);
+    expect(ctx.library.info(FIXTURE_MD5)).toBeNull();
+    expect(state.groups).toHaveLength(0);
+    expect(state.preview.key).toBeNull();
+  });
+
+  it('checks for a rewritten open replay during polling without decoding unchanged ones', async () => {
+    const { root, dataR } = osuFolder();
+    const watcher = new Watcher(ctx);
+    const preview = new Preview(ctx, watcher, (_, kind) => kinds.push(kind));
+    await watcher.bindHandle(root);
+    await preview.open(FIXTURE_MD5);
+    expect(await watcher.poll()).toBe(false);
+    dataR.put(dataRName(FIXTURE_MD5, MS_2024), replayAs('Rewritten while polling'));
+    expect(await watcher.poll()).toBe(true);
+    await watcher.flush();
+    expect(getActiveGroup()?.replays).toHaveLength(2);
+    expect(getPrimaryReplay()?.playerName).toBe('Rewritten while polling');
+    expect(await watcher.poll()).toBe(false);
+    expect(kinds).toEqual(['open', 'live']);
   });
 
   it('polling backs off while idle instead of listing every 3 s', async () => {

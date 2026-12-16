@@ -3,11 +3,13 @@ import { getActiveGroup, getSelectedReplays, state } from '../app/state';
 import { computeSlices, type SliceStat } from '../core/analysis/slices';
 import type { Scope } from '../core/types';
 import { $, h, setChildren, setText } from './dom';
-import { DASH, num, secs, sliceLenLabel } from './format';
+import { num, secs, sliceLenLabel } from './format';
 import { showToast } from './toast';
 
-const MAX_AXIS_LABELS = 24;
-const MIN_BAR_PX = 18;
+const BAR_WIDTH = 36;
+let zoom = false;
+let measuredWidth = 0;
+let lastMap = '';
 
 export function scopeLabel(scope: Scope, sliceMs: number): string {
   const range = `${secs(scope.startMs, 1)} - ${secs(scope.endMs, 1)}`;
@@ -35,6 +37,7 @@ export function currentSlices(): SliceStat[] {
 }
 
 function barClass(s: SliceStat): string {
+  if (!s.judged) return 'bg-slate-600 hover:bg-slate-500';
   if (s.misses >= 2) return 'bg-rose-500/90 hover:bg-rose-400 border-rose-300';
   if (s.misses === 1) return 'bg-rose-500/70 hover:bg-rose-400 border-rose-400/70';
   if (s.sliderBreaks > 0) return 'bg-orange-500/80 hover:bg-orange-400 border-orange-300/70';
@@ -44,21 +47,20 @@ function barClass(s: SliceStat): string {
 
 function buildBars(slices: SliceStat[]): void {
   const strip = $('timeSliceStrip');
-  const axis = $('timeSliceAxisLabels');
-  const n = slices.length;
-  const cols = `repeat(${n}, minmax(${MIN_BAR_PX}px, 1fr))`;
-  strip.style.gridTemplateColumns = cols;
-  axis.style.gridTemplateColumns = cols;
   const maxNotes = Math.max(1, ...slices.map((s) => s.noteCount));
   const len = sliceLenLabel(state.sliceDurationMs);
   bars = slices.map((s) => {
+    const result = s.judged
+      ? `Miss: ${s.misses} | 滑条断连: ${s.sliderBreaks} | 100: ${s.c100} | 50: ${s.c50}`
+      : '无判定';
     const btn = h(
       'button',
       {
         type: 'button',
         class: `slice-bar relative w-full rounded-t-md border-t flex flex-col items-center justify-between p-0.5 cursor-pointer overflow-hidden ${barClass(s)}`,
-        style: { height: `${Math.max(22, Math.round((s.noteCount / maxNotes) * 100))}%` },
-        title: `${len} 时间片 #${s.index + 1} (${secs(s.startMs, 1)} - ${secs(s.endMs, 1)})\n物件: ${s.noteCount} | Miss: ${s.misses} | 滑条断连: ${s.sliderBreaks} | 100: ${s.c100} | 50: ${s.c50}\nK1: ${s.k1} / K2: ${s.k2} | 平均偏差: ${num(s.meanDeviation, 1, 'px')}`,
+        style: { height: `${Math.round((s.noteCount / maxNotes) * 100)}%`, 'min-height': s.misses || s.sliderBreaks ? '24px' : '13px' },
+        title: `${len} 时间片 #${s.index + 1} (${secs(s.startMs, 1)} - ${secs(s.endMs, 1)})\n物件: ${s.noteCount} | ${result}\nK1: ${s.k1} / K2: ${s.k2} | 平均偏差: ${num(s.meanDeviation, 1, 'px')}`,
+        attrs: { 'aria-label': `${secs(s.startMs, 1)} 至 ${secs(s.endMs, 1)}，${s.judged ? s.misses + ' Miss，' + s.sliderBreaks + ' 断连' : '无判定'}` },
         on: { click: () => selectSlice(s.index) },
       },
       h('span', { class: 'text-[10px] font-mono font-extrabold text-white drop-shadow leading-none' },
@@ -68,14 +70,48 @@ function buildBars(slices: SliceStat[]): void {
     return btn;
   });
   setChildren(strip, ...bars);
-  const step = Math.max(1, Math.ceil(n / MAX_AXIS_LABELS));
-  setChildren(axis, ...slices.map((s) =>
-    h('span', { class: 'whitespace-nowrap overflow-visible' }, s.index % step === 0 ? sliceLenLabel(s.startMs) : ''),
-  ));
+  layoutSlices();
+}
+
+function layoutSlices(): void {
+  const n = bars.length;
+  const scroll = $('sliceScroll');
+  const width = measuredWidth || scroll.clientWidth - 8;
+  const dense = n * BAR_WIDTH > width;
+  const expanded = dense && zoom;
+  const button = $('btnSliceZoom');
+  button.classList.toggle('hidden', !dense);
+  button.textContent = expanded ? '缩回全图' : '放大';
+  button.setAttribute('aria-pressed', String(expanded));
+  if (!n || width <= 0) return;
+  const perBar = expanded ? BAR_WIDTH : width / n;
+  const gap = perBar < 4 ? 0 : perBar < 18 ? 1 : 4;
+  scroll.classList.toggle('dense', perBar < BAR_WIDTH);
+  scroll.classList.toggle('compact', !gap);
+  for (const id of ['timeSliceStrip', 'timeSliceAxisLabels']) {
+    const track = $(id);
+    track.style.gridTemplateColumns = `repeat(${n}, minmax(0, 1fr))`;
+    track.style.width = expanded ? `${n * BAR_WIDTH}px` : '100%';
+    track.style.columnGap = gap + 'px';
+  }
+  const step = Math.max(1, Math.ceil(56 / perBar));
+  const labels = [];
+  for (let i = 0; i < n; i += step) {
+    if (i && (n - i) * perBar < 42) break;
+    labels.push(h('span', { style: { 'grid-column': String(i + 1) } }, sliceLenLabel(i * state.sliceDurationMs)));
+  }
+  setChildren($('timeSliceAxisLabels'), ...labels);
+  revealActiveSlice();
 }
 
 export function renderSlicePanel(): void {
+  if (lastMap !== state.activeKey) {
+    lastMap = state.activeKey ?? '';
+    zoom = false;
+  }
   const slices = currentSlices();
+  const hasReplay = slices.some(s => s.judged > 0);
+  $<HTMLButtonElement>('btnJumpWorstSlice').disabled = !hasReplay;
   if (!slices.length) {
     setChildren($('timeSliceStrip'));
     setChildren($('timeSliceAxisLabels'));
@@ -85,9 +121,7 @@ export function renderSlicePanel(): void {
   bars.forEach((b, i) => b.classList.toggle('active-slice', s.type === 'slice' && s.sliceIndex === i));
   setText('sliceTotalCountLabel', String(slices.length));
   setText('currentScopeBadge', `当前分析：${scopeLabel(s, state.sliceDurationMs)}`);
-  setText('sliceLenHint', `${sliceLenLabel(state.sliceDurationMs)} 时间片`);
-  const rangeText = `${secs(s.startMs)} - ${secs(s.endMs)}`;
-  setText('customRangeSummaryText', getActiveGroup() ? `当前区间: ${rangeText} (时长 ${secs(s.endMs - s.startMs)})` : `当前区间: ${DASH}`);
+  if (zoom) revealActiveSlice();
   ($('sliceDurationSelect') as HTMLSelectElement).value = String(state.sliceDurationMs);
 }
 
@@ -95,16 +129,32 @@ export function renderSlicePanel(): void {
 export function revealActiveSlice(): void {
   const s = state.scope;
   if (s.type !== 'slice' || s.sliceIndex === undefined) return;
-  bars[s.sliceIndex]?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  if (!zoom) return;
+  const scroll = $('sliceScroll');
+  const x = s.sliceIndex * BAR_WIDTH;
+  if (x < scroll.scrollLeft || x + BAR_WIDTH > scroll.scrollLeft + scroll.clientWidth) {
+    scroll.scrollLeft = x - scroll.clientWidth / 2;
+  }
 }
 
 export function bindSlicePanel(): void {
+  new ResizeObserver(([entry]) => {
+    const w = entry.contentRect.width;
+    if (w !== measuredWidth) {
+      measuredWidth = w;
+      layoutSlices();
+    }
+  }).observe($('sliceScroll'));
+  $('btnSliceZoom').addEventListener('click', () => {
+    zoom = !zoom;
+    layoutSlices();
+  });
   $('sliceDurationSelect').addEventListener('change', (e) => {
     setSliceDuration(parseInt((e.target as HTMLSelectElement).value, 10));
   });
   $('btnResetFullMapScope').addEventListener('click', () => showFullMap());
   $('btnJumpWorstSlice').addEventListener('click', () => {
-    if (!jumpToWorstSlice()) showToast('没有 Miss', '已选回放在整张图上都没有模拟 Miss 或滑条断连，已定位到第 1 个分片', 'cyan');
+    if (!jumpToWorstSlice()) showToast('未找到失误', '已记录的判定中没有 Miss 或滑条断连', 'cyan');
     requestAnimationFrame(revealActiveSlice);
   });
 }

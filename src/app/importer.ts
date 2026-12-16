@@ -1,10 +1,9 @@
-import { parseOsu } from '../core/formats/osu';
-import type { OsrHeader } from '../core/formats/osr';
+import { peekOsrHeader, type OsrHeader } from '../core/formats/osr';
 import type { DecodedReplay } from '../core/replay/decode';
 import { toReplayHeader } from '../core/replay/decode';
 import { decodeMods } from '../core/replay/mods';
 import type { Beatmap, Replay } from '../core/types';
-import { addBeatmaps, addPending, addReplays, logImport, removePending, setActiveBeatmap, updateWatcher } from './actions';
+import { addBeatmaps, addPending, addReplays, logImport, removeLocalReplays, removePending, setActiveBeatmap, updateWatcher } from './actions';
 import type { Engine } from './engine';
 import type { Library } from './library';
 import { state, type ImportItem, type ImportReport, type ImportStatus } from './state';
@@ -45,9 +44,9 @@ export function replayFromDecoded(dec: DecodedReplay, fileName: string): Replay 
   };
 }
 
-function existingKeys(): Set<string> {
-  const keys = new Set<string>();
-  const add = (r: Replay) => keys.add(replayKey({ ...r, totalScore: r.header.totalScore }));
+function existingKeys(): Map<string, string | undefined> {
+  const keys = new Map<string, string | undefined>();
+  const add = (r: Replay) => keys.set(replayKey({ ...r, totalScore: r.header.totalScore }), r.localKey);
   for (const g of state.groups) g.replays.forEach(add);
   state.pending.forEach(add);
   return keys;
@@ -63,6 +62,9 @@ export interface ImportOptions {
   transient?: boolean;
   /** Select / switch to the imported replays (default true); false when paging in older replays. */
   select?: boolean;
+  localKeys?: Map<File, string>;
+  expectedMap?: string;
+  current?: () => boolean;
 }
 
 let queue: Promise<unknown> = Promise.resolve();
@@ -85,7 +87,7 @@ async function makeResolver(ctx: ImportContext, batchMaps: Beatmap[]) {
     const loaded = state.groups.find((g) => g.key === md5)?.beatmap ?? batchMaps.find((b) => b.md5 === md5);
     if (loaded) return { beatmap: loaded };
     if (!libraryCache.has(md5)) {
-      const res = await ctx.library.resolve(md5);
+      const res = await ctx.library.resolve(md5, ctx.engine);
       if (res && 'beatmap' in res) {
         libraryCache.set(md5, res.beatmap);
         batchMaps.push(res.beatmap);
@@ -119,7 +121,7 @@ async function doImport(files: File[], ctx: ImportContext, origin: string, opts:
   for (const f of dbFiles) {
     try {
       const idx = await ctx.engine.parseOsuDb(await bytesOf(f));
-      const n = ctx.library.setDbIndex(idx.entries);
+      const n = ctx.library.setDbIndex(idx.entries, ctx.engine);
       updateWatcher({ dbEntries: ctx.library.size });
       record(f, 'library', `已建立谱面库索引：${n} 张谱面（版本 ${idx.version}）${ctx.library.songs ? '' : '；尚未绑定 Songs 目录，请绑定 osu! 根目录后才能按需读取谱面'}`);
     } catch (e) {
@@ -131,7 +133,7 @@ async function doImport(files: File[], ctx: ImportContext, origin: string, opts:
   const mapsFromFiles: Beatmap[] = [];
   for (const f of osuFiles) {
     try {
-      const map = parseOsu(await bytesOf(f), { fileName: f.name, source: 'file' });
+      const map = await ctx.engine.parseOsu(await bytesOf(f), { fileName: f.name, source: 'file' });
       if (state.groups.some((g) => g.key === map.md5) || batchMaps.some((b) => b.md5 === map.md5)) {
         record(f, 'duplicate', `谱面已存在（MD5 ${map.md5.slice(0, 8)}…）`);
         continue;
@@ -155,10 +157,20 @@ async function doImport(files: File[], ctx: ImportContext, origin: string, opts:
 
   for (const f of osrFiles) {
     try {
-      const dec = await ctx.engine.decodeReplay(await bytesOf(f));
+      if (opts.current && !opts.current()) break;
+      const bytes = await bytesOf(f);
+      const hint = peekOsrHeader(bytes);
+      if (opts.expectedMap && hint && hint.beatmapMd5 !== opts.expectedMap) {
+        record(f, 'failed', '回放文件与当前谱面的 MD5 不匹配');
+        continue;
+      }
+      const match = hint?.mode === 0 ? await resolve(hint.beatmapMd5) : null;
+      const dec = await ctx.engine.decodeReplay(bytes, match?.beatmap ?? undefined);
       const h = dec.header;
+      if (opts.expectedMap && h.beatmapMd5 !== opts.expectedMap) throw new Error('回放与当前谱面的 MD5 不匹配');
       const key = replayKey(h);
-      if (keys.has(key)) {
+      const localKey = opts.localKeys?.get(f);
+      if (keys.has(key) && (!localKey || keys.get(key) !== localKey)) {
         record(f, 'duplicate', `回放已导入过（${h.playerName}）`);
         continue;
       }
@@ -166,15 +178,20 @@ async function doImport(files: File[], ctx: ImportContext, origin: string, opts:
         record(f, 'nonStd', `非 std 模式（Mode ${h.mode}），已跳过`);
         continue;
       }
-      keys.add(key);
       const rep = replayFromDecoded(dec, f.name);
-      const { beatmap, error } = await resolve(h.beatmapMd5);
+      if (localKey) {
+        rep.localKey = localKey;
+        rep.localStamp = { size: f.size, lastModified: f.lastModified };
+      }
+      const { beatmap, error } = match ?? await resolve(h.beatmapMd5);
       if (!beatmap) {
+        keys.set(key, localKey);
         pending.push(rep);
         record(f, 'pending', `缺少谱面（MD5 ${h.beatmapMd5}）${error ? '：' + error : '，请导入对应的 .osu'}`);
         continue;
       }
-      if (rep.frames) rep.analysis = await ctx.engine.analyze(beatmap, rep.frames, rep.mods);
+      if (rep.frames) rep.analysis = dec.analysis ?? await ctx.engine.analyze(beatmap, rep.frames, rep.mods);
+      keys.set(key, localKey);
       resolved.push(rep);
       record(f, 'ok', rep.decodeError ? `已导入结算信息，${rep.decodeError}（无轨迹数据）` : `${h.playerName} · ${beatmap.title} [${beatmap.version}]`);
     } catch (e) {
@@ -185,8 +202,10 @@ async function doImport(files: File[], ctx: ImportContext, origin: string, opts:
   // Previously pending replays whose beatmap arrived in this batch.
   const attachedIds = new Set<string>();
   for (const rep of state.pending) {
-    const map = batchMaps.find((b) => b.md5 === rep.beatmapMd5);
-    if (!map) continue;
+    const map = dbFiles.length && ctx.library.songs
+      ? (await resolve(rep.beatmapMd5)).beatmap
+      : batchMaps.find((b) => b.md5 === rep.beatmapMd5);
+    if (!map || map.mode !== 0) continue;
     try {
       if (rep.frames) rep.analysis = await ctx.engine.analyze(map, rep.frames, rep.mods);
       resolved.push(rep);
@@ -197,6 +216,7 @@ async function doImport(files: File[], ctx: ImportContext, origin: string, opts:
     }
   }
 
+  if (opts.current && !opts.current()) return { report: { at: Date.now(), origin, items: [] }, statusByFile: new Map() };
   for (const m of mapsFromFiles) ctx.library.remember(m);
   commitBatch(batchMaps, resolved, pending, attachedIds, mapsFromFiles, opts);
   const report: ImportReport = { at: Date.now(), origin, items };
@@ -208,6 +228,8 @@ function commitBatch(
   maps: Beatmap[], resolved: Replay[], pending: Replay[], attachedIds: Set<string>, mapsFromFiles: Beatmap[], opts: ImportOptions,
 ): void {
   const transient = opts.transient ?? false;
+  const replaced = new Set(resolved.flatMap(r => r.localKey ? [r.localKey] : []));
+  if (replaced.size) removeLocalReplays(replaced);
   const neededMaps = maps.filter((m) => mapsFromFiles.includes(m) || resolved.some((r) => r.beatmapMd5 === m.md5));
   addBeatmaps(neededMaps, transient);
   // Anything brought in by hand is kept, even if its map was first opened from the browser.
@@ -219,29 +241,35 @@ function commitBatch(
 }
 
 /** Tries to resolve pending replays through the library (after osu!.db or a Songs scan becomes available). */
-export function resolvePendingFromLibrary(ctx: ImportContext): Promise<number> {
-  const run = queue.then(() => doResolvePending(ctx));
+export function resolvePendingFromLibrary(ctx: ImportContext, only?: string): Promise<number> {
+  const revision = ctx.library.revision;
+  const current = () => revision === ctx.library.revision && (!only || state.activeKey === only);
+  const run = queue.then(() => doResolvePending(ctx, current, only));
   queue = run.catch(() => undefined);
   return run;
 }
 
-async function doResolvePending(ctx: ImportContext): Promise<number> {
+async function doResolvePending(ctx: ImportContext, current: () => boolean, only?: string): Promise<number> {
   if (!state.pending.length) return 0;
   const batchMaps: Beatmap[] = [];
   const resolve = await makeResolver(ctx, batchMaps);
   const resolved: Replay[] = [];
   const ids = new Set<string>();
   for (const rep of state.pending) {
+    if (!current()) return 0;
+    if (only && rep.beatmapMd5 !== only) continue;
     const { beatmap } = await resolve(rep.beatmapMd5);
-    if (!beatmap) continue;
-    if (rep.frames) rep.analysis = await ctx.engine.analyze(beatmap, rep.frames, rep.mods);
-    resolved.push(rep);
+    if (!beatmap || beatmap.mode !== 0) continue;
+    const analysis = rep.frames ? await ctx.engine.analyze(beatmap, rep.frames, rep.mods) : null;
+    resolved.push({ ...rep, analysis });
     ids.add(rep.id);
   }
+  if (!current()) return 0;
   if (resolved.length) {
     addBeatmaps(batchMaps);
+    for (const g of state.groups) if (resolved.some(r => !r.localKey && r.beatmapMd5 === g.key)) g.transient = false;
     removePending(ids);
-    addReplays(resolved);
+    addReplays(resolved, !only);
   }
   return resolved.length;
 }

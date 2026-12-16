@@ -1,19 +1,15 @@
 // Performance check (B30): 5-minute map with 1500 objects and several replays.
 // Usage: npm run build && node scripts/perf.mjs
-import { spawn } from 'node:child_process';
-import puppeteer from 'puppeteer-core';
+import { startBrowser } from './browser.mjs';
 
-const CHROME = process.env.CHROME_PATH ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const PORT = 4180;
-const server = spawn('npx', ['vite', 'preview', '--port', String(PORT), '--strictPort'], { stdio: 'pipe' });
-await new Promise((resolve) => server.stdout.on('data', (d) => String(d).includes(String(PORT)) && resolve()));
-
-const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ['--no-sandbox'] });
+const replayCount = Number(process.env.REPLAY_COUNT ?? 4);
+if (!Number.isSafeInteger(replayCount) || replayCount < 1) throw new Error('REPLAY_COUNT must be a positive integer');
+const { browser, url, close } = await startBrowser();
 let failed = false;
 try {
   const page = await browser.newPage();
   await page.setViewport({ width: 1600, height: 1200, deviceScaleFactor: 2 });
-  await page.goto(`http://localhost:${PORT}/`, { waitUntil: 'networkidle0' });
+  await page.goto(url, { waitUntil: 'networkidle0' });
   await page.waitForFunction(() => document.querySelectorAll('#replayListContainer > div').length === 3);
 
   await page.evaluate(() => {
@@ -38,13 +34,22 @@ try {
   });
   await page.waitForFunction(() => document.querySelector('#beatmapCountBadge').textContent === '3 张谱面');
 
+  const fits = () => page.$eval('#sliceScroll', el => el.scrollWidth <= el.clientWidth + 1);
+  if (!(await fits())) throw new Error('long-map overview overflows');
+  await page.click('#btnSliceZoom');
+  if (await fits()) throw new Error('zoom failed to expand the slice strip');
+  await page.click('#btnSliceZoom');
+  if (!(await fits())) throw new Error('zoom failed to restore the overview');
+  console.log('long-map overview and zoom ok');
+
   const simStart = Date.now();
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < replayCount; i++) {
     await page.click('#btnSimulateLiveScore');
     await page.waitForFunction((n) => document.querySelectorAll('#replayListContainer > div').length === n, { timeout: 30000 }, i + 1);
   }
-  console.log(`synthesised 4 replays in ${Date.now() - simStart} ms (worker)`);
+  console.log(`synthesised ${replayCount} replays in ${Date.now() - simStart} ms (worker)`);
   await page.click('#btnSelectAllReplays');
+  await page.waitForFunction(n => document.querySelectorAll('#replayListContainer input:checked').length === n, {}, replayCount);
   await page.click('#btnResetFullMapScope');
   const duration = await page.$eval('#timeTotalLabel', (e) => e.textContent);
   console.log(`map duration ${duration}`);
@@ -88,25 +93,28 @@ try {
     await new Promise((r) => setTimeout(r, 16));
   }
   await page.mouse.up();
+  if (!await page.$eval('#currentScopeBadge', e => e.textContent.includes('自定义区间'))) throw new Error('range drag did not select a scope');
   const dragLong = await page.evaluate(() => window.__long.splice(0));
   console.log(`range drag: ${Date.now() - t0} ms for 60 moves, long tasks: ${dragLong.length} (max ${Math.max(0, ...dragLong).toFixed(0)} ms)`);
   if (dragLong.some((d) => d > 100)) failed = true;
   for (const tab of ['tap', 'trend']) {
     await page.click(`.detail-tab-btn[data-tab="${tab}"]`);
+    const before = await page.$eval('#currentScopeBadge', e => e.textContent);
+    const box = await page.$eval('#timelineTrackWrapper', (e) => { const r = e.getBoundingClientRect(); return { x: r.x, y: r.y + r.height / 2, w: r.width }; });
     await page.mouse.move(box.x + box.w * 0.3, box.y);
     await page.mouse.down();
     for (let i = 0; i <= 30; i++) {
-      await page.mouse.move(box.x + box.w * (0.3 + 0.6 * (i / 30)), box.y);
+      await page.mouse.move(box.x + box.w * (0.3 + (tab === 'tap' ? 0.6 : 0.4) * (i / 30)), box.y);
       await new Promise((r) => setTimeout(r, 16));
     }
     await page.mouse.up();
+    if (await page.$eval('#currentScopeBadge', e => e.textContent) === before) throw new Error(`drag failed on ${tab} tab`);
     const l = await page.evaluate(() => window.__long.splice(0));
     console.log(`range drag on ${tab} tab: long tasks ${l.length} (max ${Math.max(0, ...l).toFixed(0)} ms)`);
     if (l.some((d) => d > 100)) failed = true;
   }
 } finally {
-  await browser.close();
-  server.kill();
+  await close();
 }
 console.log(failed ? 'PERF CHECK FAILED' : 'perf ok');
 process.exit(failed ? 1 : 0);

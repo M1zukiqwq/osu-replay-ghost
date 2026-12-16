@@ -45,7 +45,7 @@ function statusText(): { text: string; dot: string; title: string } {
         : `此浏览器不支持 FileSystemObserver，改为定时列出 Data/r 的文件名：没有变化时间隔逐渐放宽到 ${POLL_MAX_MS / 1000} 秒，页面在后台时暂停，回到页面立即检查。`,
     };
   }
-  return { text: '内置演示库已就绪 (未绑定本地目录)', dot: DOT.idle, title: '' };
+  return { text: hasRealData() ? '本地文件 · 未绑定目录' : '演示模式 · 未绑定目录', dot: DOT.idle, title: '' };
 }
 
 export interface HeaderDeps { engine: Engine; watcher: Watcher; onImported: (o: ImportOutcome) => void }
@@ -85,6 +85,7 @@ export function renderHeader(deps: HeaderDeps): void {
 
 async function bindRoot(deps: HeaderDeps, root: DirHandle): Promise<void> {
   await deps.watcher.bindHandle(root);
+  if (root !== deps.watcher.rootHandle) return;
   if (state.watcher.status === 'bound') {
     void saveRootHandle(root);
     const w = state.watcher;
@@ -118,6 +119,29 @@ async function authoriseSongs(deps: HeaderDeps): Promise<void> {
 }
 
 export async function initHeader(deps: HeaderDeps): Promise<void> {
+  const compact = matchMedia('(max-width: 1179px)');
+  const setPanel = (panel: 'Library' | 'Analysis', visible: boolean) => {
+    $(panel.toLowerCase() + 'Panel').hidden = !visible;
+    $('btn' + panel).setAttribute('aria-expanded', String(visible));
+  };
+  setPanel('Library', !compact.matches);
+  compact.addEventListener('change', () => setPanel('Library', !compact.matches));
+  for (const panel of ['Library', 'Analysis'] as const) {
+    $('btn' + panel).addEventListener('click', () => {
+      const el = $(panel.toLowerCase() + 'Panel');
+      const show = el.hidden;
+      // In a single column the first click should bring off-screen analysis into view.
+      if (panel === 'Analysis' && !show && el.getBoundingClientRect().top >= window.innerHeight) {
+        el.scrollIntoView({ block: 'start' });
+        return;
+      }
+      setPanel(panel, show);
+      if (panel === 'Library' && compact.matches) window.scrollTo(0, 0);
+      if (panel === 'Analysis' && show && matchMedia('(max-width: 940px)').matches) {
+        $('analysisPanel').scrollIntoView({ block: 'start' });
+      }
+    });
+  }
   $('btnToggleAudio').addEventListener('click', () => setAudio(!state.audioEnabled));
   $('btnSimulateLiveScore').addEventListener('click', async () => {
     const res = await simulateNewPlay(deps.engine);
@@ -127,7 +151,10 @@ export async function initHeader(deps: HeaderDeps): Promise<void> {
     clearDemoData();
     showToast('已清除演示数据', '只保留你导入的谱面与回放', 'cyan');
   });
-  $('pendingBadge').addEventListener('click', () => $('pendingSection').scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
+  $('pendingBadge').addEventListener('click', () => {
+    setPanel('Library', true);
+    $('pendingSection').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  });
 
   $('btnBindOsuDir').addEventListener('click', async () => {
     if (hasDirectoryPicker()) {

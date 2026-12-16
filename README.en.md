@@ -31,16 +31,19 @@ Everything is parsed and computed locally in your browser. **No files are upload
   - Only when you pick a beatmap is its `.osu` read from `Songs/`, followed by its local replays from `Data/r/` and `Replays/` (newest 30 first; older ones load on request). `Replays/` names carry no MD5, so the first time, the first 128 bytes of each file are read to match it; after that only new files are read.
   - After a play, that beatmap moves to the top of "recently played" with a "new" badge. If it is the beatmap you are previewing, the new replay is added straight away and becomes the primary.
   - New plays are picked up from `FileSystemObserver` change events (Chrome / Edge 133+), so folders are not scanned while idle. Browsers without it fall back to listing file names on a timer: the interval backs off from 3 to 15 seconds while nothing changes, pauses while the page is hidden, and checks immediately when you come back.
+  - Rebinding clears the old folder index and local scores. Manual imports stay available. Failed files are skipped during paging and retried on reopening a map. Polling compares the size and modification time of loaded replays on the current map to detect overwritten files.
   - osu! only writes `osu!.db` when the game exits, so maps downloaded during the current session may be missing from it. Opening such a map hashes only the `Songs/` folders that `osu!.db` doesn't list.
   - Only the last few beatmaps opened from the browser stay in memory; older ones are released together with their replays.
   - You can also pick files manually, or drop `.osr` / `.osu` / `osu!.db` anywhere on the page.
 - **Grouping by beatmap**: replays are grouped by beatmap MD5, and different versions of the same BeatmapID are listed separately. Replays whose beatmap isn't loaded yet wait in a "pending" list and attach themselves once you import the matching `.osu`.
 - **Time-slice diagnosis**
-  - Slices of 1 / 2 / 3 / 5 seconds; bar colours show misses, slider breaks, 100s/50s, or a clean full combo.
+  - Choose 1, 2, 3 or 5 second slices. Grey means there are no judgements. Other colours indicate misses, slider breaks, 100s/50s or all 300s. Long maps initially fit the available width. Select 「放大」 to inspect individual slices.
+  - Slider breaks use the time of the first dropped checkpoint for navigation, timeline markers and slice counts. Aim samples still refer to note heads.
   - One click jumps to the slice with the most misses (slider breaks break ties).
   - You can also drag-select any range on the progress bar (works on touch screens).
   - Below the main progress bar, a detail bar shows only the current range (plus 10%, at least 100 ms, on each side) with the primary replay's misses, slider breaks and 100/50s marked; hover a mark to see why. Click to seek; drag to select a sub-range and zoom into it, level by level, and step back out with 「返回上一区间」 (back to previous range); drag the handles to fine-tune the edges.
 - **Ghost playback**
+  - The top bar toggles the library and analytics panels. The library starts collapsed on narrow screens. Numbers identify each replay in the sidebar, playfield and key monitor.
   - Cursor trails from several replays are overlaid, with K1/K2 press markers and lines from each circle centre to where you actually hit.
   - At a slider break the follow circle is drawn, with the dropped tick / repeat / tail, where the cursor was, and why (key released, outside the follow circle, not picked up again).
   - Step through the replay's real frames, jump to the previous/next miss or slider break, play at 0.1x–1.0x, with synthesised hitsounds.
@@ -79,7 +82,7 @@ npm run preview    # preview dist/ locally
 ### Option 1: Bind your osu! folder (recommended)
 
 1. Open the page in **Chrome or Edge**. Folder binding relies on the File System Access API.
-2. Click 「绑定本地 osu! 根目录」 (bind osu! folder) in the header and select your osu! stable install folder:
+2. Click 「绑定 osu! 目录」 (bind osu! folder) in the header and select your osu! stable install folder:
    - Windows default: `%LOCALAPPDATA%\osu!`
    - macOS (Wine wrapper): `/Applications/osu!.app/Contents/Resources/drive_c/Program Files/osu!/`. Press <kbd>⌘</kbd><kbd>⇧</kbd><kbd>G</kbd> in the picker to type the path.
 3. Once bound, the beatmap browser on the left switches to 「最近游玩」 (recently played). Click a beatmap and only then are its local replays read; you can also find beatmaps by ID or keyword under 「搜索」 (search).
@@ -90,7 +93,7 @@ After a page reload, click 「恢复绑定」 (restore binding) and grant access
 
 ### Option 2: Manual import
 
-Click 「手动导入 .osr / .osu」 (manual import), or drop files onto the page. Replays find their beatmap by MD5. When the import finishes, a summary notification appears; click 「查看明细」 (details) to see the result and any error for each file.
+Click 「导入文件」 (manual import), or drop files onto the page. Replays find their beatmap by MD5. When the import finishes, a summary notification appears; click 「查看明细」 (details) to see the result and any error for each file.
 
 ### Analyzing a play
 
@@ -102,6 +105,7 @@ Click 「手动导入 .osr / .osu」 (manual import), or drop files onto the pag
 ## How the numbers are computed
 
 - **Settled results and simulated judgements are kept apart.**
+  - The simulation skips timeout misses after the final frame and sliders with unrecorded checkpoints. A missed tap without a key press contributes no aim sample. A clean partial recording only describes the recorded objects.
   - The 300 / 100 / Miss counts on replay and beatmap cards come from the `.osr` header, i.e. the game's own results, and are labelled 「结算」 (settled).
   - Misses, offsets and hit errors in the slice chart and analytics panel come from this tool re-judging the cursor data. They are labelled 「模拟」 (simulated) and may differ from the settled results.
 - **The simulated judgement is an approximation**:
@@ -124,11 +128,11 @@ npm test             # unit tests (Vitest)
 npm run typecheck    # type check
 npm run smoke        # build + end-to-end checks in headless Chrome (external network blocked)
 npm run perf         # frame rate and drag responsiveness on a 5-minute / 1500-object map
-npm run fixtures     # regenerate test fixtures (needs python3)
+npm run fixtures     # regenerate test fixtures (needs Python 3)
 npm run screenshot   # regenerate docs/screenshot.png
 ```
 
-`smoke`, `perf` and `screenshot` default to Chrome's macOS location; set `CHROME_PATH` to point at a browser on other systems.
+`smoke`, `perf` and `screenshot` check common browser paths on Windows, macOS and Linux. Use `CHROME_PATH` for a custom executable and `PYTHON` for a Python 3 interpreter. The performance test overlays four replays by default. Set `REPLAY_COUNT` to change this number.
 
 ### Project layout
 
@@ -142,7 +146,7 @@ src/
     replay/      frame decoding, HR flip, key press events
     analysis/    judgement, aim decomposition, metrics, time slices, speed resampling
     demo/        seeded PRNG, synthetic replays, demo beatmaps
-  worker/      Web Worker: LZMA decompression, osu!.db parsing, judgement
+  worker/      Web Worker for beatmap parsing, library search, replay decoding and judgement
   app/         state and actions, import pipeline, beatmap library, folder watcher (file names only), beatmap browser, replay preview
   ui/          rendering (canvas, charts, panels)
 scripts/       fixture generation, end-to-end checks, perf checks, screenshots
@@ -155,7 +159,7 @@ tests/         unit tests and fixtures (all fixtures are generated by scripts)
 - All external text (beatmap titles, player names, file names, …) is rendered as plain text. The code never uses `innerHTML`, and a test enforces this.
 - Slider paths follow osu-framework's `PathApproximator`. Catmull sliders use the same uniform Catmull-Rom as the game.
 - LZMA decoding stops at the size declared in the `.osr`, matching the 7-Zip SDK the game uses.
-- Decompression, parsing and judgement run in a Web Worker, and lookups in the render loop use binary search. A 5-minute, 1500-object map with 5 replays overlaid plays at 60 fps.
+- The Web Worker parses beatmaps, indexes and searches the library, and decodes and judges matched replays in one pass. Consecutive imports for the same beatmap reuse its data.
 
 ## Known limitations
 

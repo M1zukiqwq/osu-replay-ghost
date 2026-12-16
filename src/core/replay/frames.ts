@@ -84,7 +84,7 @@ export interface CursorSample extends Vec2 { k1: boolean; k2: boolean; velocity:
  * keys are a step function taken from f0, frameIndex is f0's index.
  */
 export function sampleCursor(frames: Frame[], t: number): CursorSample | null {
-  if (frames.length === 0) return null;
+  if (!frames.length || t > frames[frames.length - 1].time) return null;
   const i0 = frameIndexAt(frames, t);
   if (i0 < 0) {
     const f = frames[0];

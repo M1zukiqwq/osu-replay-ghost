@@ -66,7 +66,8 @@ function python(mode: PyMode, data: Uint8Array): Uint8Array {
   const src = join(tmp, `in-${++tmpSeq}`);
   const dst = join(tmp, `out-${tmpSeq}`);
   writeFileSync(src, data);
-  execFileSync('python3', ['-c', PY_SCRIPT, mode, src, dst], { timeout: 30_000, stdio: ['ignore', 'ignore', 'pipe'] });
+  const executable = process.env.PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3');
+  execFileSync(executable, ['-c', PY_SCRIPT, mode, src, dst], { timeout: 30_000, stdio: ['ignore', 'ignore', 'pipe'] });
   return new Uint8Array(readFileSync(dst));
 }
 

@@ -1,6 +1,6 @@
 import type { Beatmap } from '../types';
 import type { AnalyzedReplay } from './metrics';
-import { isEffective, isSliderBreak } from './metrics';
+import { hasLanding, isEffective } from './metrics';
 import { sliceCount, sliceIndexOf } from './scope';
 
 export interface SliceStat {
@@ -8,8 +8,9 @@ export interface SliceStat {
   startMs: number;
   endMs: number;
   noteCount: number;
+  judged: number;
   misses: number;
-  /** Sliders that broke combo without being a miss; bucketed by the slider's start like every judgement. */
+  /** Sliders that broke combo without being a miss; counted at the first dropped checkpoint. */
   sliderBreaks: number;
   c100: number;
   c50: number;
@@ -28,7 +29,7 @@ export function computeSlices(beatmap: Beatmap, selected: AnalyzedReplay[], slic
   for (let i = 0; i < n; i++) {
     stats.push({
       index: i, startMs: i * sliceLen, endMs: Math.min((i + 1) * sliceLen, d),
-      noteCount: 0, misses: 0, sliderBreaks: 0, c100: 0, c50: 0, meanDeviation: null, k1: 0, k2: 0,
+      noteCount: 0, judged: 0, misses: 0, sliderBreaks: 0, c100: 0, c50: 0, meanDeviation: null, k1: 0, k2: 0,
     });
   }
   for (const o of beatmap.hitObjects) {
@@ -39,12 +40,19 @@ export function computeSlices(beatmap: Beatmap, selected: AnalyzedReplay[], slic
     for (const j of rep.analysis.judgments) {
       const i = sliceIndexOf(j.noteTime, sliceLen, d);
       if (i < 0 || !isEffective(j)) continue;
-      if (j.judgment === 'MISS') stats[i].misses++;
-      else if (j.judgment === '100') stats[i].c100++;
-      else if (j.judgment === '50') stats[i].c50++;
-      if (isSliderBreak(j)) stats[i].sliderBreaks++;
-      devSum[i] += j.radialOffset;
-      devCount[i]++;
+      const brk = j.slider?.break;
+      const bucket = brk ? sliceIndexOf(brk.time, sliceLen, d) : i;
+      if (bucket < 0) continue;
+      const stat = stats[bucket];
+      stat.judged++;
+      if (j.judgment === 'MISS') stat.misses++;
+      else if (j.judgment === '100') stat.c100++;
+      else if (j.judgment === '50') stat.c50++;
+      if (brk) stat.sliderBreaks++;
+      if (hasLanding(j)) {
+        devSum[i] += j.radialOffset;
+        devCount[i]++;
+      }
     }
     for (const p of rep.analysis.keyPresses) {
       const i = sliceIndexOf(p.time, sliceLen, d);

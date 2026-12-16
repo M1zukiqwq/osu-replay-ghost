@@ -1,4 +1,5 @@
 import { COMBO_COLORS, getActiveGroup, getPrimaryReplay, getSelectedReplays, replayColor, state } from '../app/state';
+import { hasLanding } from '../core/analysis/metrics';
 import { FOLLOW_RADIUS_SCALE } from '../core/analysis/slider';
 import { effectiveDifficulty } from '../core/beatmap/difficulty';
 import { objectPositionAt } from '../core/formats/osu';
@@ -210,6 +211,13 @@ function drawVectors(c: CanvasRenderingContext2D, judgments: Judgment[], t: numb
     const color = miss ? MISS_COLOR : headBreak ? BREAK_COLOR : '#fbbf24';
     const nx = sx(j.noteX);
     const ny = sy(j.noteY);
+    if (!hasLanding(j)) {
+      c.fillStyle = color;
+      c.font = 'bold 14px "JetBrains Mono", monospace';
+      c.textAlign = 'center';
+      c.fillText(miss ? '✕ MISS · 漏按' : '✕ 断连 · 漏按', nx, ny - 12);
+      continue;
+    }
     const hx = sx(j.hitX);
     const hy = sy(j.hitY);
     c.strokeStyle = color;
@@ -309,13 +317,17 @@ function drawPresses(c: CanvasRenderingContext2D, presses: KeyPress[], t: number
     c.strokeStyle = '#090d16';
     c.lineWidth = 1.5;
     c.beginPath();
-    c.arc(sx(kp.x), sy(kp.y), active ? 7.5 : 5, 0, Math.PI * 2);
+    const size = active ? 7 : 5;
+    c.translate(sx(kp.x), sy(kp.y));
+    if (kp.key === 'K2') c.rotate(Math.PI / 4);
+    c.rect(-size, -size, 2 * size, 2 * size);
     c.fill();
     c.stroke();
-    if (isPri || active) {
+    if (isPri) {
+      if (kp.key === 'K2') c.rotate(-Math.PI / 4);
       c.font = 'bold 10px "JetBrains Mono", monospace';
       c.textAlign = 'left';
-      c.fillText(kp.key, sx(kp.x) + 8, sy(kp.y) - 4);
+      c.fillText(kp.key, 8, -4);
     }
     c.restore();
   }
@@ -337,6 +349,7 @@ export function renderPlayfield(): void {
   drawObjects(c, visibleObjects(map, t, eff.preempt), t, eff.radius, eff.preempt);
   if (state.showAimVectors && primary) drawVectors(c, primary.analysis.judgments, t);
 
+  const labels: { x: number; y: number; color: string; text: string }[] = [];
   for (const rep of selected) {
     const isPri = rep.id === primary?.id;
     const color = replayColor(rep);
@@ -378,12 +391,28 @@ export function renderPlayfield(): void {
     c.lineWidth = 2.2;
     c.strokeStyle = '#ffffff';
     c.stroke();
-    c.font = isPri ? 'bold 11px Inter, sans-serif' : '10px Inter, sans-serif';
-    c.fillStyle = color;
-    c.textAlign = 'left';
-    c.textBaseline = 'alphabetic';
-    c.fillText(rep.playerName.replace(/^LocalPlayer /, ''), cx + 13, cy + 4);
+    labels.push({ x: cx, y: cy, color, text: '#' + (rep.colorIdx + 1) });
     c.restore();
   }
+  // Keep the same short ID as the HUD. Place labels in free slots, never on another cursor.
+  const occupied = labels.map(({ x, y }) => ({ x, y }));
+  c.save();
+  c.font = 'bold 16px "JetBrains Mono", monospace';
+  c.textBaseline = 'middle';
+  c.textAlign = 'center';
+  for (const label of labels) {
+    for (const dy of [0, 25, -25, 50, -50]) {
+      const x = label.x + (label.x < CANVAS_W - 70 ? 43 : -43);
+      const y = label.y + dy;
+      if (y < 12 || y > CANVAS_H - 12 || occupied.some(p => Math.abs(p.x - x) < 41 && Math.abs(p.y - y) < 24)) continue;
+      occupied.push({ x, y });
+      c.fillStyle = '#070a12db';
+      c.fillRect(x - 21, y - 11, 42, 22);
+      c.fillStyle = label.color;
+      c.fillText(label.text, x, y, 40);
+      break;
+    }
+  }
+  c.restore();
   if (state.showAimVectors && primary) drawSliderChecks(c, primary.analysis.judgments, t, cacheFor(map).maxDuration, eff.radius);
 }

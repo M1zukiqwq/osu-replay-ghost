@@ -1,7 +1,7 @@
 import type { Beatmap, BeatmapInfo, Replay, Scope } from '../core/types';
 import type { AnalyzedReplay } from '../core/analysis/metrics';
 
-export const REPLAY_COLORS = ['#22d3ee', '#f472b6', '#fbbf24', '#34d399', '#a78bfa'] as const;
+export const REPLAY_COLORS = ['#60a5fa', '#a78bfa', '#fbbf24', '#34d399', '#fb923c', '#bef264', '#e879f9'] as const;
 export const COMBO_COLORS = ['#38bdf8', '#f472b6', '#34d399', '#fbbf24'] as const;
 export const DEFAULT_SLICE_MS = 2000;
 export const DEFAULT_SPEED = 0.25;
@@ -73,6 +73,7 @@ export interface PreviewState {
   /** Local replay files of `key` (Data/r + Replays/); null when no osu! folder is bound. */
   total: number | null;
   loaded: number;
+  failed: number;
   error: string | null;
 }
 
@@ -127,7 +128,7 @@ function initialState(): AppState {
       songsAvailable: false, songsNeedsAuth: null, songsScan: null, localReplays: 0, restorable: null,
     },
     browser: { tab: 'loaded', query: '', recent: [], recentTotal: 0, results: [], resultTotal: 0 },
-    preview: { key: null, loading: false, total: null, loaded: 0, error: null },
+    preview: { key: null, loading: false, total: null, loaded: 0, failed: 0, error: null },
     importLog: [],
   };
 }
@@ -183,7 +184,21 @@ export function getDurationMs(): number {
 }
 
 export function replayColor(r: Pick<Replay, 'colorIdx'>): string {
-  return REPLAY_COLORS[r.colorIdx % REPLAY_COLORS.length];
+  if (r.colorIdx < REPLAY_COLORS.length) return REPLAY_COLORS[r.colorIdx];
+  // A golden-angle hue step keeps neighboring traces distinct. Use hex for Chart.js alpha suffixes.
+  const hue = (r.colorIdx * 137.508) % 360;
+  const channel = (offset: number) => {
+    const k = (offset + hue / 30) % 12;
+    return Math.round(169 - 73 * Math.max(-1, Math.min(k - 3, 9 - k, 1))).toString(16).padStart(2, '0');
+  };
+  return '#' + channel(0) + channel(8) + channel(4);
+}
+
+export function replayLabel(r: Replay): string {
+  const name = r.source === 'demo'
+    ? r.playerName.replace(/^LocalPlayer \((.*)\)$/, '$1').replace(/ #\d+/, '')
+    : r.playerName;
+  return `#${r.colorIdx + 1} ${name || '无名'}`;
 }
 
 export function findReplay(id: string): Replay | null {

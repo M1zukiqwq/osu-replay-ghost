@@ -21,6 +21,11 @@ function normalize(): void {
     if (state.activeKey) return setActiveBeatmap(state.activeKey, true);
     state.selectedIds = new Set();
     state.primaryId = null;
+    state.isPlaying = false;
+    state.isRangeSelectMode = false;
+    state.currentTimeMs = 0;
+    state.scopeHistory = [];
+    state.scope = fullScope(getDurationMs());
     return;
   }
   const valid = new Set(analyzableIds(g));
@@ -37,6 +42,7 @@ function normalize(): void {
 export function setActiveBeatmap(key: string, force = false): void {
   const g = state.groups.find((x) => x.key === key);
   if (!g || (!force && key === state.activeKey)) return;
+  if (state.preview.key !== key) updatePreview({ key: null, error: null, loading: false, total: null, loaded: 0, failed: 0 });
   state.activeKey = key;
   state.selectedIds = new Set(analyzableIds(g));
   state.primaryId = analyzableIds(g)[0] ?? null;
@@ -69,6 +75,16 @@ export function removeGroups(keys: Set<string>): void {
   notify('groups', 'selection', 'scope', 'time');
 }
 
+/** Forget scores owned by an old binding, or replaced by a newer file with the same name. */
+export function removeLocalReplays(keys?: Set<string>): void {
+  const keep = (r: Replay) => !r.localKey || (keys !== undefined && !keys.has(r.localKey));
+  for (const group of state.groups) group.replays = group.replays.filter(keep);
+  state.pending = state.pending.filter(keep);
+  if (!keys) removeGroups(new Set(state.groups.filter(g => g.transient).map(g => g.key)));
+  normalize();
+  notify('groups', 'selection');
+}
+
 /**
  * Adds replays to their beatmap groups (§7 addReplays). The active beatmap becomes the group of the
  * last added replay: if that is a different group only the new replays are selected, otherwise they
@@ -77,13 +93,15 @@ export function removeGroups(keys: Set<string>): void {
  */
 export function addReplays(list: Replay[], select = true): void {
   if (list.length === 0) return;
+  const changed = new Set<Group>();
   for (const r of list) {
     const g = state.groups.find((x) => x.key === r.beatmapMd5);
     if (!g) throw new Error(`内部错误：回放 ${r.fileName} 没有对应的谱面组`);
     r.colorIdx = g.nextColorIdx++;
     g.replays.push(r);
-    g.replays.sort(byNewest);
+    changed.add(g);
   }
+  for (const g of changed) g.replays.sort(byNewest);
   if (!select) {
     normalize();
     notify('groups', 'selection');
@@ -217,11 +235,11 @@ export function showFullMap(): void {
 
 export function jumpToWorstSlice(): boolean {
   const g = getActiveGroup();
-  if (!g) return false;
+  if (!g || !getSelectedReplays().length) return false;
   const worst = worstSlice(computeSlices(g.beatmap, getSelectedReplays(), state.sliceDurationMs));
-  if (!worst) return false;
+  if (!worst || (!worst.misses && !worst.sliderBreaks)) return false;
   selectSlice(worst.index);
-  return worst.misses + worst.sliderBreaks > 0;
+  return true;
 }
 
 /** Moves the analysis scope to the slice containing t when t is outside the current scope (D8). */

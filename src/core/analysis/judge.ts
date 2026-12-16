@@ -17,7 +17,7 @@ export const MISS_REASON = {
 
 interface Pending {
   obj: HitObject;
-  lastOutsideDistance: number | null;
+  outside: KeyPress | null;
 }
 
 function judgmentFor(absErr: number, eff: EffectiveDifficulty): JudgmentKind | null {
@@ -39,6 +39,15 @@ export function judgeReplay(beatmap: Beatmap, frames: Frame[], presses: KeyPress
   const objects = beatmap.hitObjects;
   const results: (Judgment | undefined)[] = new Array(objects.length);
   const queue: Pending[] = [];
+  const end = frames.at(-1)?.time ?? -Infinity;
+  // An explicit press can settle a head before its timestamp. Never synthesize
+  // a timeout or a slider body beyond the recording.
+  const skipped = (obj: HitObject): Judgment => ({
+    noteIndex: obj.index, noteTime: obj.time, noteX: obj.x, noteY: obj.y, objectType: obj.type,
+    judgment: 'SKIP', pressed: false, hitTime: null, hitX: obj.x, hitY: obj.y, timeError: null,
+    radialOffset: 0, longitudinalOffset: null, lateralOffset: null, isOveraim: false, isUnderaim: false,
+    keyUsed: null, missReason: '', slider: null,
+  });
 
   const base = (obj: HitObject) => {
     const origin = movementOrigin(objects, obj.index);
@@ -49,6 +58,7 @@ export function judgeReplay(beatmap: Beatmap, frames: Frame[], presses: KeyPress
   const settle = (obj: HitObject, j: Judgment, headHit: boolean): Judgment => {
     if (obj.type !== 'slider' || !obj.slider) return j;
     const checks = judgeSliderChecks(obj, frames, eff.radius);
+    if (checks.some(c => c.time > end)) return skipped(obj);
     let hitParts = headHit ? 1 : 0;
     for (const c of checks) if (c.hit) hitParts++;
     const totalParts = checks.length + 1;
@@ -70,15 +80,8 @@ export function judgeReplay(beatmap: Beatmap, frames: Frame[], presses: KeyPress
   };
 
   for (const obj of objects) {
-    if (obj.type === 'spinner') {
-      const cur = cursorPositionAt(frames, obj.time) ?? { x: obj.x, y: obj.y };
-      results[obj.index] = {
-        noteIndex: obj.index, noteTime: obj.time, noteX: obj.x, noteY: obj.y, objectType: obj.type,
-        judgment: 'SKIP', pressed: false, hitTime: null, hitX: cur.x, hitY: cur.y, timeError: null,
-        radialOffset: 0, longitudinalOffset: null, lateralOffset: null, isOveraim: false, isUnderaim: false,
-        keyUsed: null, missReason: '', slider: null,
-      };
-    } else queue.push({ obj, lastOutsideDistance: null });
+    if (obj.type === 'spinner') results[obj.index] = skipped(obj);
+    else queue.push({ obj, outside: null });
   }
 
   const finishHit = (p: Pending, press: KeyPress, kind: JudgmentKind, reason: string) => {
@@ -93,15 +96,19 @@ export function judgeReplay(beatmap: Beatmap, frames: Frame[], presses: KeyPress
 
   const finishTimeout = (p: Pending) => {
     const { origin, target } = base(p.obj);
-    const cur = cursorPositionAt(frames, p.obj.time) ?? target;
+    if (p.obj.time > end) {
+      results[p.obj.index] = skipped(p.obj);
+      return;
+    }
+    const cur = p.outside ?? cursorPositionAt(frames, p.obj.time) ?? target;
     const dist = Math.hypot(cur.x - target.x, cur.y - target.y);
     let reason: string;
-    if (p.lastOutsideDistance !== null) reason = MISS_REASON.aimOut(p.lastOutsideDistance);
+    if (p.outside) reason = MISS_REASON.aimOut(dist);
     else reason = dist <= eff.radius ? MISS_REASON.cursorOnButNoTap : MISS_REASON.cursorOffAndNoTap;
     results[p.obj.index] = settle(p.obj, {
       noteIndex: p.obj.index, noteTime: p.obj.time, noteX: p.obj.x, noteY: p.obj.y, objectType: p.obj.type,
       judgment: 'MISS', pressed: false, hitTime: null, hitX: cur.x, hitY: cur.y, timeError: null,
-      ...decomposeAim(origin, target, cur), keyUsed: null, missReason: reason, slider: null,
+      ...decomposeAim(origin, target, cur), outsidePress: !!p.outside, keyUsed: p.outside?.key ?? null, missReason: reason, slider: null,
     }, false);
   };
 
@@ -114,7 +121,7 @@ export function judgeReplay(beatmap: Beatmap, frames: Frame[], presses: KeyPress
     if (err < -eff.earlyMissWindow) continue;
     const dist = Math.hypot(press.x - p.obj.x, press.y - p.obj.y);
     if (dist > eff.radius) {
-      if (Math.abs(err) <= eff.hw50) p.lastOutsideDistance = dist;
+      if (Math.abs(err) <= eff.hw50) p.outside = press;
       continue;
     }
     const kind = judgmentFor(Math.abs(err), eff);

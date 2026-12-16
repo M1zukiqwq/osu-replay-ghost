@@ -1,22 +1,12 @@
 // End-to-end smoke test against the production build in headless Chrome, with all external network blocked.
 // Usage: npm run build && node scripts/smoke.mjs [--shots]
-import { spawn } from 'node:child_process';
+import { startBrowser } from './browser.mjs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import puppeteer from 'puppeteer-core';
 
-const CHROME = process.env.CHROME_PATH ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const PORT = 4179;
-const URL = `http://localhost:${PORT}/`;
+const { browser, url: URL, close } = await startBrowser();
 const shots = process.argv.includes('--shots');
 const fixtures = join(import.meta.dirname, '..', 'tests', 'fixtures');
-
-const server = spawn('npx', ['vite', 'preview', '--port', String(PORT), '--strictPort'], { stdio: 'pipe' });
-await new Promise((resolve, reject) => {
-  server.stdout.on('data', (d) => String(d).includes(String(PORT)) && resolve());
-  server.on('exit', (c) => reject(new Error(`preview exited ${c}`)));
-  setTimeout(() => reject(new Error('preview timeout')), 20000);
-});
 
 const failures = [];
 const check = (cond, msg) => {
@@ -24,7 +14,6 @@ const check = (cond, msg) => {
   console.log(`${cond ? '✓' : '✗'} ${msg}`);
 };
 
-const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ['--no-sandbox'] });
 try {
   const page = await browser.newPage();
   await page.setViewport({ width: 1600, height: 1300, deviceScaleFactor: 2 });
@@ -57,7 +46,7 @@ try {
   check(fontOk, 'fonts are bundled and loaded offline');
   const bg = await page.$eval('header', (e) => getComputedStyle(e).position);
   check(bg === 'sticky', 'tailwind styles applied (header is sticky)');
-  if (shots) await page.screenshot({ path: '/tmp/osu-smoke-1.png', fullPage: true });
+  if (shots) await page.screenshot({ path: join(import.meta.dirname, '../dist/smoke-1.png'), fullPage: true });
 
   // The 4:3 playfield must never grow over the key HUD column, even when that column is tall.
   await page.click('#btnSelectAllReplays');
@@ -160,6 +149,11 @@ try {
   check(!(await page.$eval('#pendingSection', (e) => e.classList.contains('hidden'))), 'orphan replay shown in pending list [B2]');
   check(!(await page.$eval('#dropOverlay', (e) => e.classList.contains('hidden'))) === false, 'drop overlay hidden after drop');
 
+  check((await text('#statSliceMissCount')) === '—' && (await text('#statSliceMissReason')) === '暂无回放数据',
+    'a map without replays has no simulated score');
+  check(await page.evaluate(() => document.querySelector('#btnJumpWorstSlice').disabled &&
+    [...document.querySelectorAll('.slice-bar')].every(b => b.classList.contains('bg-slate-600'))), 'unjudged slices are neutral');
+
   // Simulate a new play on the demo map.
   await page.click('#beatmapGroupList > button:nth-last-child(2)');
   await page.click('#btnSimulateLiveScore');
@@ -169,13 +163,43 @@ try {
   await page.click('#btnClearDemo');
   await new Promise((r) => setTimeout(r, 200));
   check((await text('#beatmapCountBadge')) === '2 张谱面', `clear demo leaves imported maps (${await text('#beatmapCountBadge')})`);
-  if (shots) await page.screenshot({ path: '/tmp/osu-smoke-2.png', fullPage: true });
+  if (shots) await page.screenshot({ path: join(import.meta.dirname, '../dist/smoke-2.png'), fullPage: true });
+
+  // Load the real worker-side database index and try a missing Songs folder.
+  await page.evaluate((bytes) => {
+    const dt = new DataTransfer();
+    dt.items.add(new File([new Uint8Array(bytes)], 'osu!.db'));
+    document.body.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  }, [...readFileSync(join(fixtures, 'osudb_20250107.db'))]);
+  await page.waitForFunction(() => document.querySelector('#importResultsSummary').textContent.includes('谱面库索引'));
+  const previous = await text('#canvasBeatmapTitleHud');
+  await page.type('#beatmapSearchInput', '1001');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#previewStatusText').textContent.includes('Songs 目录不可用'));
+  check((await text('#beatmapCountBadge')) === '1 个结果' && (await text('#canvasBeatmapTitleHud')) === previous
+    && await page.$eval('#previewStatus', e => e.clientHeight > 0), 'worker search and failed preview keep the active map and show an error');
+
+  await page.reload({ waitUntil: 'networkidle0' });
+  await page.waitForFunction(() => document.querySelectorAll('#replayListContainer > div').length === 3);
+  for (const [width, height] of [[1366, 768], [1280, 720], [390, 844], [320, 740]]) {
+    await page.setViewport({ width, height, deviceScaleFactor: 1 });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await settle();
+    check(await page.evaluate(() => {
+      const play = document.querySelector('#btnPlayPause').getBoundingClientRect();
+      return play.top > 0 && play.bottom <= innerHeight && document.documentElement.scrollWidth <= innerWidth
+        && [...document.querySelectorAll('.transport-buttons button')].every(e => e.offsetWidth > 0);
+    }), `${width}×${height}: play is above the fold, no horizontal page overflow, all step buttons accessible`);
+  }
+  await page.click('#btnLibrary');
+  check(await page.$eval('#libraryPanel', e => !e.hidden), 'mobile library expands');
+  await page.click('#btnLibrary');
+  check(await page.$eval('#libraryPanel', e => e.hidden), 'mobile library collapses');
 
   check(errors.length === 0, `no console/page errors${errors.length ? ': ' + errors.join(' | ') : ''}`);
   check(external.length === 0, `no external network requests${external.length ? ': ' + external.join(', ') : ''}`);
 } finally {
-  await browser.close();
-  server.kill();
+  await close();
 }
 if (failures.length) {
   console.error(`\n${failures.length} check(s) failed`);

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   adjustScope, clearDemoData, drillScope, popScope, quickSelect, seek, selectSlice, setActiveBeatmap, setPrimary, setScope,
   setSliceDuration, toggleReplay,
@@ -11,7 +11,8 @@ import { fileMapSongsSource, Library } from '../src/app/library';
 import { getActiveGroup, getPrimaryReplay, getSelectedReplays, isAnalyzable, resetState, state } from '../src/app/state';
 import { parseOsu } from '../src/core/formats/osu';
 import { mulberry32 } from '../src/core/demo/prng';
-import { dbEntry, fixture, fixtureFile, osuText } from './helpers';
+import { stepFrames } from '../src/ui/player';
+import { dbEntry, fixture, fixtureFile, frames, osuText } from './helpers';
 
 const engine = createDirectEngine();
 let ctx: ImportContext;
@@ -41,6 +42,15 @@ function checkInvariants(): void {
 }
 
 describe('import pipeline', () => {
+  it('analyzes known-map replays during decode without a second pass over transferred frames', async () => {
+    const local = createDirectEngine();
+    const analyze = vi.spyOn(local, 'analyze');
+    await importFiles(['fixture_map.osu', 'replay_nm.osr', 'replay_hr.osr'].map(f => fixtureFile(f)), { ...ctx, engine: local }, 'test');
+    expect(getSelectedReplays()).toHaveLength(2);
+    expect(getSelectedReplays().every(r => r.analysis.judgments.length > 0)).toBe(true);
+    expect(analyze).not.toHaveBeenCalled();
+  });
+
   it('replays without a beatmap wait in pending and attach to the right group later [B2]', async () => {
     await loadDemo(engine);
     const before = getActiveGroup()!.replays.length;
@@ -220,6 +230,18 @@ describe('state actions and invariants [B18 B27]', () => {
   });
 });
 
+it('steps past a whole group of repeated timestamps in either direction', async () => {
+  await loadDemo(engine);
+  getPrimaryReplay()!.frames = frames([[0,1,1,0],[100,1,1,5],[100,2,1,5],[100,2,1,0],[130,1,1,0]]);
+  seek(100);
+  stepFrames(-1);
+  expect(state.currentTimeMs).toBe(0);
+  stepFrames(1);
+  expect(state.currentTimeMs).toBe(100);
+  stepFrames(1);
+  expect(state.currentTimeMs).toBe(130);
+});
+
 describe('demo data', () => {
   it('loads the documented initial view', async () => {
     await loadDemo(engine);
@@ -233,6 +255,21 @@ describe('demo data', () => {
     expect(state.currentTimeMs).toBe(4100);
     expect(state.playbackSpeed).toBe(0.25);
     expect(g.replays.every((r) => r.source === 'demo')).toBe(true);
+  });
+
+  it('never replaces a user selection when an asynchronous demo finishes', async () => {
+    await importFiles([fixtureFile('fixture_map.osu')], ctx, 'test');
+    await loadDemo(engine);
+    expect(state.activeKey).toBe(FIXTURE_MD5);
+    const initial = getActiveGroup()!;
+    const pending = simulateNewPlay(engine);
+    const other = state.groups.find(g => g.key !== initial.key)!;
+    setActiveBeatmap(other.key);
+    seek(500);
+    await pending;
+    expect(initial.replays).toHaveLength(1);
+    expect(state.activeKey).toBe(other.key);
+    expect(state.currentTimeMs).toBe(500);
   });
 
   it('HR demo replays are generated in HR conventions and are not mass-missed [B4]', async () => {

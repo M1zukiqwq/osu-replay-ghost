@@ -16,6 +16,7 @@ export class ReplayIndex {
   private byMd5 = new Map<string, Map<string, number | null>>();
   private md5ByName = new Map<string, string>();
   private exported = new Map<string, string | null>();
+  private exportsByMap = new Map<string, Set<string>>();
   private recentCache: RecentEntry[] | null = null;
 
   get dataRCount(): number {
@@ -30,6 +31,7 @@ export class ReplayIndex {
     this.byMd5.clear();
     this.md5ByName.clear();
     this.exported.clear();
+    this.exportsByMap.clear();
     this.recentCache = null;
   }
 
@@ -81,7 +83,7 @@ export class ReplayIndex {
   }
 
   countFor(md5: string): number {
-    return (this.byMd5.get(md5)?.size ?? 0) + this.exportedFor(md5).length;
+    return (this.byMd5.get(md5)?.size ?? 0) + (this.exportsByMap.get(md5)?.size ?? 0);
   }
 
   /** Beatmaps with Data/r replays, most recently played first. */
@@ -105,23 +107,33 @@ export class ReplayIndex {
   }
 
   setExported(name: string, md5: string | null): void {
+    this.removeExported(name);
     this.exported.set(name, md5);
+    if (md5) {
+      let names = this.exportsByMap.get(md5);
+      if (!names) this.exportsByMap.set(md5, (names = new Set()));
+      names.add(name);
+    }
   }
 
   removeExported(name: string): void {
+    const md5 = this.exported.get(name);
+    if (md5) {
+      const names = this.exportsByMap.get(md5)!;
+      names.delete(name);
+      if (!names.size) this.exportsByMap.delete(md5);
+    }
     this.exported.delete(name);
   }
 
   /** Drops vanished Replays/ names; returns the names whose header has not been read yet. */
   syncExportedNames(names: string[]): string[] {
     const present = new Set(names);
-    for (const name of [...this.exported.keys()]) if (!present.has(name)) this.exported.delete(name);
+    for (const name of this.exported.keys()) if (!present.has(name)) this.removeExported(name);
     return names.filter((n) => !this.exported.has(n));
   }
 
   exportedFor(md5: string): string[] {
-    const out: string[] = [];
-    for (const [name, m] of this.exported) if (m === md5) out.push(name);
-    return out.sort();
+    return [...(this.exportsByMap.get(md5) ?? [])].sort();
   }
 }

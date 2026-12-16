@@ -43,7 +43,7 @@ async function synthesizeReplay(
       count300: s.c300, count100: s.c100, count50: s.c50, countGeki: 0, countKatu: 0, countMiss: s.cMiss,
       totalScore: meta.totalScore ?? (s.c300 * 300 + s.c100 * 100 + s.c50 * 50) * 10,
       maxCombo: maxComboOf(analysis.judgments),
-      perfect: s.cMiss === 0,
+      perfect: s.cMiss === 0 && s.sliderBreaks === 0,
       accuracy: headerAccuracy(s.c300, s.c100, s.c50, s.cMiss),
     },
     frames,
@@ -62,7 +62,7 @@ export async function loadDemo(engine: Engine): Promise<void> {
     const map = parseOsu(enc.encode(demoOsuText(spec)), { fileName: `${spec.artist} - ${spec.title} [${spec.version}].osu`, source: 'demo' });
     maps.set(spec.key, map);
   }
-  addBeatmaps([...maps.values()].reverse());
+  const replays: Replay[] = [];
   const now = Date.now();
   for (const spec of [...DEMO_REPLAYS].reverse()) {
     const map = maps.get(spec.mapKey)!;
@@ -73,8 +73,13 @@ export async function loadDemo(engine: Engine): Promise<void> {
       playedAt: now - spec.minutesAgo * 60000,
       totalScore: spec.totalScore,
     });
-    addReplays([rep]);
+    replays.push(rep);
   }
+  // Publish once. A user import or preview may have finished during synthesis.
+  const showInitialView = !state.activeKey;
+  addBeatmaps([...maps.values()].reverse());
+  addReplays(replays, false);
+  if (!showInitialView) return;
   const fd = maps.get('fd')!;
   setActiveBeatmap(fd.md5, true);
   toggleReplay('rep_fd_3', false);
@@ -100,6 +105,11 @@ export async function simulateNewPlay(engine: Engine): Promise<{ ok: boolean; ti
     fileName: `Data/r/${g.beatmap.md5}-${now}.osr（演示）`,
     playedAt: now,
   });
+  if (!state.groups.includes(g)) return { ok: false, title: '已取消模拟', detail: '原谱面已移除' };
+  if (getActiveGroup() !== g) {
+    addReplays([rep], false);
+    return { ok: true, title: '已生成演示成绩', detail: `已加入 ${g.beatmap.title} 的回放列表` };
+  }
   addReplays([rep]);
   const hasMiss = jumpToWorstSlice();
   const len = state.sliceDurationMs / 1000;

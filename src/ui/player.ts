@@ -1,6 +1,6 @@
 import { advanceTime, ensureTimeInScope, seek, setLayer, setPlaying, setSpeed } from '../app/actions';
 import { getDurationMs, getPrimaryReplay, state } from '../app/state';
-import { frameIndexAt } from '../core/replay/frames';
+import { frameIndexAt, lowerBoundFrames } from '../core/replay/frames';
 import type { Judgment } from '../core/types';
 import { playHitsound, warmUpAudio } from './audio';
 import { $ } from './dom';
@@ -109,15 +109,14 @@ export function stepFrames(n: number): void {
     return;
   }
   const frames = pri.frames;
-  const idx = frameIndexAt(frames, t);
-  const exact = idx >= 0 && frames[idx].time === t;
-  let target: number;
-  if (n > 0) target = idx < 0 ? n - 1 : idx + n;
-  else target = exact ? idx + n : idx + n + 1;
-  target = Math.max(0, Math.min(frames.length - 1, target));
-  // Skip over frames that share a timestamp so each step visibly moves.
-  if (frames[target].time === t && target + Math.sign(n) >= 0 && target + Math.sign(n) < frames.length) target += Math.sign(n);
-  seek(frames[target].time);
+  // A run of identical timestamps is one visible step.
+  let target = t;
+  for (let remaining = Math.abs(n); remaining > 0; remaining--) {
+    const idx = n > 0 ? frameIndexAt(frames, target) + 1 : lowerBoundFrames(frames, target) - 1;
+    if (!frames[idx]) break;
+    target = frames[idx].time;
+  }
+  seek(target);
 }
 
 /** Jumps to the primary replay's previous/next miss or slider break, wrapping around; switches scope if needed (D8). */
@@ -130,7 +129,7 @@ export function jumpToMiss(dir: 1 | -1): void {
   }
   const times = problemTimes(pri.analysis.judgments);
   if (!times.length) {
-    showToast('当前主视角无 Miss', '该 Replay 在模拟判定中没有 Miss，也没有滑条断连', 'emerald');
+    showToast('未找到失误', '主视角已记录的判定中没有 Miss 或滑条断连', 'cyan');
     return;
   }
   const t = state.currentTimeMs;

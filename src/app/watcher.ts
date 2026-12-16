@@ -1,6 +1,6 @@
 import { OSR_PEEK_BYTES, peekOsrHeader } from '../core/formats/osr';
 import { parseDataRName } from '../core/formats/replayFiles';
-import { updateBrowser, updateWatcher } from './actions';
+import { removeLocalReplays, updateBrowser, updatePreview, updateWatcher } from './actions';
 import { publishRecent } from './browser';
 import {
   getFileIn, hasFsObserver, listNames, observeDir, tryGetDir, type DirHandle, type FsChangeRecord, type FsObserver,
@@ -123,6 +123,8 @@ async function forEachLimit<T>(items: T[], limit: number, fn: (item: T) => Promi
  * otherwise from polling that backs off while idle and pauses while the page is hidden.
  */
 export class Watcher {
+  onReset?: () => void;
+  onChanged?: (key: string) => void;
   readonly index = new ReplayIndex();
   /** Called with new or rewritten replay files of the map currently shown in the preview. */
   onActiveMapFiles: ((md5: string, files: LocalReplayFile[]) => Promise<void> | void) | null = null;
@@ -167,6 +169,11 @@ export class Watcher {
 
   private stop(): void {
     this.generation++;
+    this.onReset?.();
+    this.ctx.library.reset();
+    removeLocalReplays();
+    updateBrowser({ recent: [], recentTotal: 0, results: [], resultTotal: 0, query: '' });
+    updatePreview({ key: null, total: null, loading: false, loaded: 0, failed: 0, error: null });
     for (const o of this.observers.values()) o.disconnect();
     this.observers.clear();
     if (this.settleTimer) clearTimeout(this.settleTimer);
@@ -182,13 +189,18 @@ export class Watcher {
   }
 
   private async loadDb(read: () => Promise<File | null>): Promise<void> {
+    const gen = this.generation;
     const file = await read();
+    if (gen !== this.generation) return;
     if (!file) {
       updateWatcher({ dbEntries: null });
       return;
     }
-    const idx = await this.ctx.engine.parseOsuDb(new Uint8Array(await file.arrayBuffer()));
-    this.ctx.library.setDbIndex(idx.entries);
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (gen !== this.generation) return;
+    const idx = await this.ctx.engine.parseOsuDb(bytes);
+    if (gen !== this.generation) return;
+    this.ctx.library.setDbIndex(idx.entries, this.ctx.engine);
     updateWatcher({ dbEntries: this.ctx.library.size });
   }
 
@@ -209,7 +221,7 @@ export class Watcher {
     this.root = root;
     updateWatcher({
       status: 'scanning', rootName: root.name, mode: 'handle', detection: null, error: null,
-      songsNeedsAuth: null, songsScan: null, restorable: null,
+      dbEntries: null, songsAvailable: false, localReplays: 0, songsNeedsAuth: null, songsScan: null, restorable: null,
     });
     try {
       await this.loadDb(async () => {
@@ -219,6 +231,7 @@ export class Watcher {
           return null;
         }
       });
+      if (gen !== this.generation) return;
       let songsPath: string | null = null;
       for await (const [name, h] of root.entries()) {
         if (h.kind === 'file' && /^osu!\..+\.cfg$/i.test(name)) {
@@ -226,18 +239,23 @@ export class Watcher {
           break;
         }
       }
+      if (gen !== this.generation) return;
       if (songsPath && isAbsolutePath(songsPath)) {
         this.ctx.library.songs = null;
         updateWatcher({ songsNeedsAuth: songsPath, songsAvailable: false });
       } else {
         const songs = await tryGetDir(root, (songsPath ?? 'Songs').split(/[\\/]+/).filter(Boolean));
+        if (gen !== this.generation) return;
         this.ctx.library.songs = songs ? handleSongsSource(songs) : null;
         updateWatcher({ songsAvailable: !!songs });
       }
 
       this.source = handleSource(root);
       // Observe first so nothing written during the initial listing is lost.
-      for (const dir of REPLAY_DIRS) await this.observe(dir);
+      for (const dir of REPLAY_DIRS) {
+        await this.observe(dir);
+        if (gen !== this.generation) return;
+      }
       const names = await this.source.list('data');
       if (gen !== this.generation) return;
       this.index.syncDataR(names ?? []);
@@ -245,7 +263,7 @@ export class Watcher {
       updateWatcher({ status: 'bound', lastScanAt: Date.now(), localReplays: this.index.dataRCount, detection: this.detection() });
       updateBrowser({ tab: 'recent' });
       await resolvePendingFromLibrary(this.ctx);
-      this.schedulePoll();
+      if (gen === this.generation) this.schedulePoll();
     } catch (e) {
       if (gen === this.generation) updateWatcher({ status: 'error', error: describeError(e) });
     }
@@ -273,7 +291,7 @@ export class Watcher {
     }
     updateWatcher({
       status: 'scanning', rootName: rootName || '所选目录', mode: 'files', detection: null, error: null,
-      songsNeedsAuth: null, songsScan: null,
+      dbEntries: null, songsAvailable: false, localReplays: 0, songsNeedsAuth: null, songsScan: null,
     });
     try {
       await this.loadDb(async () => byPath.get('osu!.db') ?? null);
@@ -285,6 +303,7 @@ export class Watcher {
           break;
         }
       }
+      if (gen !== this.generation) return;
       const songs = new Map<string, File>();
       const prefix = songsPath + '/';
       for (const [k, f] of byPath) if (k.startsWith(prefix)) songs.set(k.slice(prefix.length), f);
@@ -316,6 +335,7 @@ export class Watcher {
     const source = this.source;
     if (!source) return [];
     await this.syncExported();
+    if (source !== this.source) return [];
     const out = this.index.dataRFor(md5).map((r) => this.ref(source, 'data', r.name, r.playedAt));
     for (const name of this.index.exportedFor(md5)) out.push(this.ref(source, 'replays', name, null));
     return out;
@@ -327,22 +347,27 @@ export class Watcher {
 
   private async syncExported(): Promise<void> {
     if (!this.source || (this.exportedSynced && this.observers.has('replays'))) return;
-    const names = await this.source.list('replays');
-    await forEachLimit(names ? this.index.syncExportedNames(names) : [], HEADER_READ_CONCURRENCY, (n) => this.readHeader(n));
+    const source = this.source;
+    const names = await source.list('replays');
+    if (source !== this.source) return;
+    await forEachLimit(names ? this.index.syncExportedNames(names) : [], HEADER_READ_CONCURRENCY, (n) => this.readHeader(n, source));
+    if (source !== this.source) return;
     if (!this.exportedSynced) {
       this.exportedSynced = true;
       this.schedulePoll(); // Replays/ joins polling now if it is not observed
     }
   }
 
-  private async readHeader(name: string): Promise<string | null> {
+  private async readHeader(name: string, source: ReplaySource): Promise<string | null> {
+    if (source !== this.source) return null;
     let md5: string | null = null;
     try {
-      const file = await this.source!.file('replays', name);
+      const file = await source.file('replays', name);
       md5 = peekOsrHeader(new Uint8Array(await file.slice(0, OSR_PEEK_BYTES).arrayBuffer()))?.beatmapMd5 ?? null;
     } catch {
       // unreadable or still being written; a later change event reads it again
     }
+    if (source !== this.source) return null;
     this.index.setExported(name, md5);
     return md5;
   }
@@ -355,9 +380,9 @@ export class Watcher {
 
   private async observe(dir: ReplayDir): Promise<boolean> {
     if (this.observers.has(dir)) return true;
-    const handle = await this.source?.handle?.(dir);
-    if (!handle) return false;
     const gen = this.generation;
+    const handle = await this.source?.handle?.(dir);
+    if (!handle || gen !== this.generation) return false;
     const obs = await observeDir(handle, (records) => {
       if (gen === this.generation) this.onRecords(dir, records);
     });
@@ -401,6 +426,8 @@ export class Watcher {
   }
 
   private forget(dir: ReplayDir, name: string): void {
+    this.queued.delete(`${dir}/${name}`);
+    this.onChanged?.(`${dir}/${name}`);
     if (dir === 'data') this.index.removeDataR(name);
     else this.index.removeExported(name);
   }
@@ -427,6 +454,7 @@ export class Watcher {
       for (const dir of [...this.rescan]) {
         this.rescan.delete(dir);
         const names = await source.list(dir);
+        if (gen !== this.generation) return;
         if (!names) continue;
         const unknown = dir === 'data' ? this.index.diffDataR(names) : this.exportedSynced ? this.index.syncExportedNames(names) : [];
         for (const name of unknown) this.queued.set(`${dir}/${name}`, { dir, name });
@@ -436,13 +464,15 @@ export class Watcher {
       const active = state.activeKey;
       const forActive: LocalReplayFile[] = [];
       for (const { dir, name } of items) {
+        this.onChanged?.(`${dir}/${name}`);
         if (dir === 'data') {
           const parsed = parseDataRName(name);
           if (!parsed) continue;
           if (this.index.addDataR(name) && parsed.md5 !== active) this.fresh.add(parsed.md5);
           if (parsed.md5 === active) forActive.push(this.ref(source, 'data', name, parsed.playedAt));
         } else {
-          const md5 = await this.readHeader(name);
+          const md5 = await this.readHeader(name, source);
+          if (gen !== this.generation) return;
           if (md5 && md5 === active) forActive.push(this.ref(source, 'replays', name, null));
         }
       }
@@ -477,7 +507,9 @@ export class Watcher {
   private async pollRound(): Promise<void> {
     this.pollTimer = null;
     if (isHidden()) return; // resumed by wake() when the page becomes visible
+    const gen = this.generation;
     const found = await this.poll();
+    if (gen !== this.generation) return;
     this.pollDelay = found ? POLL_MIN_MS : Math.min(POLL_MAX_MS, Math.round(this.pollDelay * POLL_BACKOFF));
     this.schedulePoll();
   }
@@ -491,8 +523,25 @@ export class Watcher {
     void this.pollRound();
   }
 
+  /** Compare metadata only for replays already opened on the current map, never the whole library. */
+  private async changedFiles(source: ReplaySource, dir: ReplayDir): Promise<string[]> {
+    const loaded = state.groups.find(g => g.key === state.activeKey)?.replays ?? [];
+    const changed: string[] = [];
+    await forEachLimit(loaded, HEADER_READ_CONCURRENCY, async rep => {
+      const stamp = rep.localStamp;
+      if (!stamp || !rep.localKey?.startsWith(dir + '/') || source !== this.source) return;
+      try {
+        const file = await source.file(dir, rep.fileName);
+        if (stamp.size !== file.size || stamp.lastModified !== file.lastModified) changed.push(rep.fileName);
+      } catch {
+        // A vanished file is handled by the directory listing.
+      }
+    });
+    return changed;
+  }
+
   /**
-   * One polling round over the folders that are not observed: list names only and queue unknown ones
+   * One polling round over the folders that are not observed: queue new names and changed files
    * (read after SETTLE_MS). Replays/ is only listed once its headers were needed. Returns whether
    * anything new turned up.
    */
@@ -508,11 +557,14 @@ export class Watcher {
         if (gen !== this.generation) return false;
         if (!names) continue;
         const unknown = dir === 'data' ? this.index.diffDataR(names) : this.index.syncExportedNames(names);
+        unknown.push(...await this.changedFiles(source, dir));
+        if (gen !== this.generation) return false;
         for (const name of unknown) this.queued.set(`${dir}/${name}`, { dir, name });
         found ||= unknown.length > 0;
         // A folder that appeared after binding can switch to change events now.
         if (hasFsObserver() && (await this.observe(dir))) updateWatcher({ detection: this.detection() });
       }
+      if (gen !== this.generation) return false;
       if (found) this.scheduleSettle();
       else {
         this.publish();
@@ -533,14 +585,18 @@ export class Watcher {
     updateWatcher({ songsScan: { done: 0, total: 0 } });
     try {
       const files = await songs.listOsuFiles();
+      if (songs !== this.ctx.library.songs) return 0;
       updateWatcher({ songsScan: { done: 0, total: files.length } });
-      const hashed = await this.ctx.engine.hashFiles(files, (done, total) => updateWatcher({ songsScan: { done, total } }));
+      const hashed = await this.ctx.engine.hashFiles(files, (done, total) => {
+        if (songs === this.ctx.library.songs) updateWatcher({ songsScan: { done, total } });
+      });
+      if (songs !== this.ctx.library.songs) return 0;
       this.ctx.library.addScanResults(hashed);
       updateWatcher({ dbEntries: this.ctx.library.size });
       await resolvePendingFromLibrary(this.ctx);
       return hashed.length;
     } finally {
-      updateWatcher({ songsScan: null });
+      if (songs === this.ctx.library.songs) updateWatcher({ songsScan: null });
     }
   }
 }

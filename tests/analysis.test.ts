@@ -268,7 +268,7 @@ describe('metrics [B13 B14 B15 B16]', () => {
 
   it('notes on a slice boundary are counted exactly once, consistently with the panel [B16]', () => {
     const m = map({ objects: ['100,100,2000,1,0', '100,100,4000,1,0'] });
-    const rep = analyzed(m, frames([[0, 0, 0, 0]]));
+    const rep = analyzed(m, frames([[0, 0, 0, 0], [5000, 0, 0, 0]]));
     const slices = computeSlices(m, [rep], 2000);
     expect(slices.map((s) => s.noteCount)).toEqual([0, 1, 1, 0, 0]);
     expect(slices.reduce((a, s) => a + s.misses, 0)).toBe(2);
@@ -303,7 +303,7 @@ describe('metrics [B13 B14 B15 B16]', () => {
     }
     const f = frames([
       [1400, 100, 100, 0], ...ride, [1616, 100, 100, 0], // slider released early → break at its tick (2000 ms)
-      [2900, 400, 100, 0], [3000 + 60, 400, 100, 10], [3100, 400, 100, 0], // +60 ms → 100
+      [2900, 400, 100, 0], [3000 + 60, 400, 100, 10], [3100, 400, 100, 0], [4000, 0, 0, 0], // +60 ms → 100
     ]);
     const marks = judgmentMarks(analyzeReplay(m, f, 0).judgments, 0, 10000);
     expect(marks.map((k) => [k.kind, Math.round(k.time)])).toEqual([['miss', 1000], ['break', 2000], ['meh', 3000], ['miss', 3500]]);
@@ -326,7 +326,7 @@ describe('metrics [B13 B14 B15 B16]', () => {
   it('miss reason falls back to other replays and then to “无失误”', () => {
     const m = twoCircles();
     const good = analyzed(m, frames([[1000, 100, 100, 5], [1030, 100, 100, 0], [1500, 400, 100, 10], [1530, 400, 100, 0]]));
-    const bad = { ...analyzed(m, frames([[0, 0, 0, 0]])), id: 'bad' };
+    const bad = { ...analyzed(m, frames([[0, 0, 0, 0], [2000, 0, 0, 0]])), id: 'bad' };
     const scope = { startMs: 0, endMs: m.durationMs };
     expect(computeScopeMetrics([good, bad], good, scope, m.durationMs).missReason).toBe('其他回放有 Miss');
     expect(computeScopeMetrics([good], good, scope, m.durationMs).missReason).toBe('无失误');
@@ -341,6 +341,43 @@ describe('frames and playback helpers [B20 B21]', () => {
     expect(s.k1).toBe(false);
     expect(s.frameIndex).toBe(0);
     expect(sampleCursor(f, 16)!.k1).toBe(true);
+  });
+});
+
+describe('replay coverage and problem times', () => {
+  it('stops sampling and judging past the last frame, including unfinished sliders', () => {
+    const m = map({ objects: ['100,100,1000,1,0', '100,100,1500,2,0,L|300:100,1,200', '300,100,4000,1,0'] });
+    const f = frames([[1000,100,100,5], [1060,100,100,0], [1500,100,100,5], [1600,128,100,5]]);
+    expect(sampleCursor(f, 1601)).toBeNull();
+    const rep = analyzed(m, f);
+    expect(rep.analysis.judgments.map(j => j.judgment)).toEqual(['300','SKIP','SKIP']);
+    expect(judgmentMarks(rep.analysis.judgments, 0, 5000)).toEqual([]);
+    expect(computeSlices(m, [rep], 2000)[2].judged).toBe(0);
+    const after = computeScopeMetrics([rep], rep, { startMs: 4000, endMs: 6000 }, m.durationMs);
+    expect(after).toMatchObject({ recorded: false, kps: null, rows: [{ recorded: false, judged: false }] });
+    expect(computeScopeMetrics([rep], rep, { startMs: 0, endMs: 6000 }, m.durationMs))
+      .toMatchObject({ recorded: true, incomplete: true, missCount: 0, effectiveCount: 1 });
+  });
+
+  it('counts a break exactly once, in the slice of its tick even without a head in that slice', () => {
+    const m = map({objects: ['100,100,1800,2,0,L|380:100,1,280']});
+    const rep = analyzed(m, frames([[0,100,100,0],[1800,100,100,5],[1900,128,100,0],[3000,200,100,0]]));
+    const slices = computeSlices(m, [rep], 2000);
+    expect(slices.map(s => s.sliderBreaks)).toEqual([0,1,0,0,0]);
+    expect(worstSlice(slices)?.index).toBe(1);
+    for (const s of slices) {
+      const panel = computeScopeMetrics([rep], rep, s, m.durationMs);
+      expect(panel.sliderBreakCount).toBe(s.sliderBreaks);
+      expect(panel.rows[0].sliderBreaks).toBe(s.sliderBreaks);
+    }
+  });
+
+  it('does not turn an idle cursor into an aim sample', () => {
+    const m = twoCircles();
+    const r = analyzed(m, frames([[0,100,100,0],[2000,100,100,0]]));
+    expect(computeScopeMetrics([r],r,{startMs:0,endMs:2000},m.durationMs)).toMatchObject({
+      missReason: MISS_REASON.cursorOnButNoTap, meanDeviation:null, overaimPct:null, underaimPct:null, radar:[]
+    });
   });
 });
 

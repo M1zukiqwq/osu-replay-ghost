@@ -1,5 +1,4 @@
-import { beatmapInfoFrom } from '../core/beatmapSearch';
-import { parseOsu } from '../core/formats/osu';
+import { beatmapInfoFrom, SearchIndex, type SearchResult } from '../core/beatmapSearch';
 import type { DbBeatmapEntry } from '../core/formats/osudb';
 import type { Beatmap, BeatmapInfo } from '../core/types';
 import type { Engine } from './engine';
@@ -86,15 +85,38 @@ export class Library {
   songs: SongsSource | null = null;
   private index = new Map<string, BeatmapLocation>();
   private infos = new Map<string, BeatmapInfo>();
+  private supplemental = new Map<string, BeatmapInfo>();
+  private searchEngine?: Engine;
+  private fallbackIndex?: SearchIndex;
+  revision = 0;
   /** Lower-cased Songs folder names already indexed (osu!.db or a scan), so scans can skip them. */
   private knownFolders = new Set<string>();
   dbLoaded = false;
+
+  reset(): void {
+    this.revision++;
+    void this.searchEngine?.resetSearch();
+    this.searchEngine = undefined;
+    this.fallbackIndex = undefined;
+    this.supplemental.clear();
+    this.songs = null;
+    this.index.clear();
+    this.infos.clear();
+    this.knownFolders.clear();
+    this.dbLoaded = false;
+  }
 
   get size(): number {
     return this.index.size;
   }
 
-  setDbIndex(entries: DbBeatmapEntry[]): number {
+  setDbIndex(entries: DbBeatmapEntry[], engine?: Engine): number {
+    this.revision++;
+    this.searchEngine = engine;
+    this.fallbackIndex = engine ? undefined : new SearchIndex(entries.filter(e => e.fileName));
+    this.index.clear();
+    this.infos = new Map(this.supplemental);
+    this.knownFolders.clear();
     let n = 0;
     for (const e of entries) {
       if (!e.md5 || !e.fileName) continue;
@@ -124,28 +146,36 @@ export class Library {
     return this.infos.get(md5) ?? null;
   }
 
-  allInfos(): IterableIterator<BeatmapInfo> {
-    return this.infos.values();
+  async search(query: string, limit: number, loaded: BeatmapInfo[]): Promise<SearchResult> {
+    const extras = new Map(this.supplemental);
+    for (const m of loaded) extras.set(m.md5, m);
+    const index = this.searchEngine ?? this.fallbackIndex ?? new SearchIndex();
+    return index.search(query, limit, [...extras.values()]);
   }
 
   /** Keeps browser metadata for a map osu!.db does not list (found by a scan or imported by hand). */
   remember(b: Beatmap): void {
-    if (!this.infos.has(b.md5)) this.infos.set(b.md5, beatmapInfoFrom(b));
+    if (this.infos.has(b.md5)) return;
+    const info = beatmapInfoFrom(b);
+    this.infos.set(b.md5, info);
+    this.supplemental.set(b.md5, info);
   }
 
   /** Reads and parses the .osu for an MD5, verifying that the file content still matches. */
-  async resolve(md5: string): Promise<ResolveResult> {
+  async resolve(md5: string, engine: Engine): Promise<ResolveResult> {
+    const revision = this.revision;
     const loc = this.index.get(md5);
     if (!loc) return null;
     if (!this.songs) return { error: '谱面库中有记录，但 Songs 目录不可用' };
     try {
       const file = await this.songs.read(loc.folder, loc.fileName);
-      const beatmap = parseOsu(new Uint8Array(await file.arrayBuffer()), {
+      const beatmap = await engine.parseOsu(new Uint8Array(await file.arrayBuffer()), {
         fileName: loc.fileName,
         source: 'library',
         modifiedAt: loc.modifiedAt,
       });
       if (beatmap.md5 !== md5) return { error: `Songs 中的 ${loc.fileName} 已被修改（MD5 不一致），请在游戏中刷新谱面库` };
+      if (revision !== this.revision) return null;
       this.remember(beatmap);
       return { beatmap };
     } catch (e) {
@@ -158,19 +188,26 @@ export class Library {
    * osu!.db (it only does so on exit). Returns how many .osu files were indexed.
    */
   async scanNewFolders(engine: Engine): Promise<number> {
-    if (!this.songs) return 0;
-    const fresh = (await this.songs.listFolders()).filter((f) => !this.knownFolders.has(f.toLowerCase()));
+    const songs = this.songs;
+    if (!songs) return 0;
+    const revision = this.revision;
+    const current = () => songs === this.songs && revision === this.revision;
+    const fresh = (await songs.listFolders()).filter((f) => !this.knownFolders.has(f.toLowerCase()));
     const files: OsuFileRef[] = [];
+    const scanned: string[] = [];
     for (const folder of fresh) {
+      if (!current()) return 0;
       try {
-        files.push(...(await this.songs.listOsuFilesIn(folder)));
+        files.push(...(await songs.listOsuFilesIn(folder)));
+        scanned.push(folder.toLowerCase());
       } catch {
         // unreadable folder: skip
       }
-      this.knownFolders.add(folder.toLowerCase());
     }
-    if (!files.length) return 0;
-    const hashed = await engine.hashFiles(files);
+    if (!current()) return 0;
+    const hashed = files.length ? await engine.hashFiles(files) : [];
+    if (!current()) return 0;
+    for (const folder of scanned) this.knownFolders.add(folder);
     this.addScanResults(hashed);
     return hashed.length;
   }

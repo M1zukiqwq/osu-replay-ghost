@@ -73,13 +73,68 @@ function compare(q: SearchQuery) {
 
 export interface SearchResult { items: BeatmapInfo[]; total: number }
 
-/** Searches osu!standard maps only, since only std replays can be analysed. O(entries). */
+/** Keep only the visible prefix, preserving insertion order for equally ranked hits. */
 export function searchBeatmaps(entries: Iterable<BeatmapInfo>, q: SearchQuery, limit: number): SearchResult {
   if (q.kind === 'empty') return { items: [], total: 0 };
   const hits: BeatmapInfo[] = [];
-  for (const e of entries) if (e.mode === 0 && matchesQuery(e, q)) hits.push(e);
-  hits.sort(compare(q));
-  return { items: hits.slice(0, limit), total: hits.length };
+  let total = 0;
+  const rank = compare(q);
+  for (const e of entries) {
+    if (e.mode !== 0 || !matchesQuery(e, q)) continue;
+    total++;
+    if (limit <= 0 || (hits.length === limit && rank(e, hits[limit - 1]) >= 0)) continue;
+    let lo = 0;
+    let hi = hits.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (rank(e, hits[mid]) < 0) hi = mid;
+      else lo = mid + 1;
+    }
+    hits.splice(lo, 0, e);
+    if (hits.length > limit) hits.pop();
+  }
+  return { items: hits, total };
+}
+
+/** The database stays resident in the worker that parsed it. Loaded maps supplement that index. */
+export class SearchIndex {
+  private maps = new Map<string, BeatmapInfo>();
+  private byId = new Map<number, BeatmapInfo[]>();
+  private bySet = new Map<number, BeatmapInfo[]>();
+
+  constructor(entries: Iterable<BeatmapInfo> = []) {
+    for (const e of entries) if (e.md5 && e.mode === 0) this.maps.set(e.md5, e);
+    const add = (index: Map<number, BeatmapInfo[]>, id: number | null, e: BeatmapInfo) => {
+      if (id === null) return;
+      const bucket = index.get(id);
+      if (bucket) bucket.push(e);
+      else index.set(id, [e]);
+    };
+    for (const e of this.maps.values()) {
+      add(this.byId, e.beatmapId, e);
+      add(this.bySet, e.beatmapSetId, e);
+    }
+  }
+
+  private *candidates(q: SearchQuery, extra: BeatmapInfo[]) {
+    if (q.kind === 'md5') {
+      const entry = this.maps.get(q.md5);
+      if (entry) yield entry;
+    } else if (q.kind === 'id') {
+      const id = q.beatmapId ?? q.anyId;
+      const set = q.beatmapSetId ?? q.anyId;
+      if (id !== null) yield* this.byId.get(id) ?? [];
+      if (set !== null) for (const e of this.bySet.get(set) ?? []) {
+        if (id === null || e.beatmapId !== id) yield e;
+      }
+    } else yield* this.maps.values();
+    for (const e of extra) if (!this.maps.has(e.md5)) yield e;
+  }
+
+  search(query: string, limit: number, extra: BeatmapInfo[] = []): SearchResult {
+    const q = parseSearchQuery(query);
+    return searchBeatmaps(this.candidates(q, extra), q, limit);
+  }
 }
 
 /** Browser metadata for a parsed .osu (demo maps, manual imports, maps found by a Songs scan). */

@@ -1,6 +1,6 @@
 import type { Beatmap } from '../core/types';
 import { addBeatmaps, removeGroups, selectDefaultReplays, setActiveBeatmap, updatePreview } from './actions';
-import { importFiles, type ImportContext, type ImportOutcome } from './importer';
+import { importFiles, resolvePendingFromLibrary, type ImportContext, type ImportOutcome } from './importer';
 import { state } from './state';
 import type { LocalReplayFile, Watcher } from './watcher';
 
@@ -18,6 +18,7 @@ export type PreviewImportKind = 'open' | 'more' | 'live';
 export class Preview {
   /** Local file keys already imported (or skipped as duplicates) per beatmap. */
   private loaded = new Map<string, Set<string>>();
+  private failed = new Set<string>();
   private lru: string[] = [];
   private token = 0;
 
@@ -27,6 +28,16 @@ export class Preview {
     private report: (o: ImportOutcome, kind: PreviewImportKind) => void,
   ) {
     watcher.onActiveMapFiles = (md5, files) => this.addLive(md5, files);
+    watcher.onReset = () => {
+      this.token++;
+      this.loaded.clear();
+      this.failed.clear();
+      this.lru = [];
+    };
+    watcher.onChanged = key => {
+      for (const loaded of this.loaded.values()) loaded.delete(key);
+      this.failed.delete(key);
+    };
   }
 
   private loadedSet(md5: string): Set<string> {
@@ -38,7 +49,8 @@ export class Preview {
   /** Shows a map: loads its .osu if needed, then the newest page of its local replays. */
   async open(md5: string): Promise<void> {
     const token = ++this.token;
-    updatePreview({ key: md5, loading: true, error: null, total: null, loaded: 0 });
+    this.failed.clear();
+    updatePreview({ key: md5, loading: true, error: null, total: null, loaded: 0, failed: 0 });
     try {
       if (!state.groups.some((g) => g.key === md5)) {
         const beatmap = await this.resolve(md5);
@@ -49,10 +61,14 @@ export class Preview {
       setActiveBeatmap(md5);
       this.watcher.markSeen(md5);
       this.touch(md5);
+      if (state.pending.some(r => r.beatmapMd5 === md5)) {
+        await resolvePendingFromLibrary(this.ctx, md5);
+        if (token !== this.token || state.activeKey !== md5) return;
+      }
       await this.loadPage(md5, token, 'open');
       // Browser-opened maps can hold dozens of replays: start from latest vs best instead of all of them.
       const g = state.groups.find((x) => x.key === md5);
-      if (token === this.token && switching && g?.transient) selectDefaultReplays();
+      if (token === this.token && state.activeKey === md5 && switching && g?.transient) selectDefaultReplays();
     } catch (e) {
       if (token === this.token) updatePreview({ error: (e as Error).message });
     } finally {
@@ -77,9 +93,9 @@ export class Preview {
 
   private async resolve(md5: string): Promise<Beatmap> {
     const lib = this.ctx.library;
-    let res = await lib.resolve(md5);
+    let res = await lib.resolve(md5, this.ctx.engine);
     // osu!.db is only rewritten when the game exits: look for maps added since then.
-    if (!res && lib.songs && (await lib.scanNewFolders(this.ctx.engine)) > 0) res = await lib.resolve(md5);
+    if (!res && lib.songs && (await lib.scanNewFolders(this.ctx.engine)) > 0) res = await lib.resolve(md5, this.ctx.engine);
     if (res && 'beatmap' in res) {
       if (res.beatmap.mode !== 0) throw new Error(`这是非 std 模式的谱面（Mode ${res.beatmap.mode}），目前只能分析 osu!standard`);
       return res.beatmap;
@@ -100,35 +116,46 @@ export class Preview {
     const done = this.loadedSet(md5);
     const count = () => all.filter((f) => done.has(f.key)).length;
     updatePreview({ total: all.length, loaded: count() });
-    const todo = all.filter((f) => !done.has(f.key)).slice(0, PAGE_SIZE);
+    const todo = all.filter((f) => !done.has(f.key) && !this.failed.has(f.key)).slice(0, PAGE_SIZE);
     if (!todo.length) return;
-    await this.importLocal(md5, todo, false, kind);
-    if (token === this.token) updatePreview({ loaded: count() });
+    await this.importLocal(md5, todo, token, kind);
+    if (token === this.token && state.preview.key === md5) updatePreview({ loaded: count(), failed: this.failed.size });
   }
 
   /** New or rewritten replay files of the map on screen (from the watcher). */
   private async addLive(md5: string, files: LocalReplayFile[]): Promise<void> {
     if (state.activeKey !== md5) return;
+    const token = this.token;
     const done = this.loadedSet(md5);
-    const todo = files.filter((f) => !done.has(f.key));
-    if (!todo.length) return;
-    await this.importLocal(md5, todo, true, 'live');
-    if (state.preview.key === md5) updatePreview({ total: this.watcher.countFor(md5), loaded: done.size });
+    for (const f of files) done.delete(f.key);
+    await this.importLocal(md5, files, token, 'live');
+    if (token === this.token && state.preview.key === md5) updatePreview({ total: this.watcher.countFor(md5), loaded: done.size, failed: this.failed.size });
   }
 
-  private async importLocal(md5: string, refs: LocalReplayFile[], select: boolean, kind: PreviewImportKind): Promise<void> {
+  private async importLocal(md5: string, refs: LocalReplayFile[], token: number, kind: PreviewImportKind): Promise<void> {
+    const current = () => token === this.token && state.activeKey === md5;
     const done = this.loadedSet(md5);
     const read: { ref: LocalReplayFile; file: File }[] = [];
     for (const ref of refs) {
+      if (!current()) return;
       try {
         read.push({ ref, file: await ref.getFile() });
       } catch {
-        // deleted since it was listed
+        if (current()) this.failed.add(ref.key);
       }
     }
-    if (!read.length) return;
-    const outcome = await importFiles(read.map((r) => r.file), this.ctx, kind === 'live' ? '新回放' : '读取本地回放', { transient: true, select });
-    for (const { ref, file } of read) if (outcome.statusByFile.get(file) !== 'failed') done.add(ref.key);
+    if (!read.length || !current()) return;
+    const localKeys = new Map(read.map(({ ref, file }) => [file, ref.key]));
+    const outcome = await importFiles([...localKeys.keys()], this.ctx, kind === 'live' ? '新回放' : '读取本地回放',
+      { transient: true, select: kind === 'live', current, localKeys, expectedMap: md5 });
+    if (!current()) return;
+    for (const { ref, file } of read) {
+      if (outcome.statusByFile.get(file) === 'failed') this.failed.add(ref.key);
+      else {
+        done.add(ref.key);
+        this.failed.delete(ref.key);
+      }
+    }
     this.report(outcome, kind);
   }
 

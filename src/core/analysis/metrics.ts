@@ -50,6 +50,23 @@ export function scopedPresses(a: ReplayAnalysis, scope: Pick<Scope, 'startMs' | 
   return a.keyPresses.slice(lo, hi);
 }
 
+export const hasLanding = (j: Judgment) => j.pressed || !!j.outsidePress;
+
+type BreakEvent = { time: number; judgment: Judgment };
+const breaks = new WeakMap<Judgment[], BreakEvent[]>();
+
+/** Breaks are ordered independently of note heads, including across slice boundaries. */
+export function breakEvents(judgments: Judgment[]): BreakEvent[] {
+  let events = breaks.get(judgments);
+  if (!events) {
+    events = [];
+    for (const j of judgments) if (j.slider?.break) events.push({ time: j.slider.break.time, judgment: j });
+    events.sort((a, b) => a.time - b.time);
+    breaks.set(judgments, events);
+  }
+  return events;
+}
+
 export const isEffective = (j: Judgment) => j.judgment !== 'SKIP';
 /** A timed hit on the circle / slider head (an early-missed slider head does not count even if the body scored). */
 export const isHit = (j: Judgment) => j.pressed && j.judgment !== 'MISS' && j.judgment !== 'SKIP' && (j.slider === null || j.slider.headHit);
@@ -76,7 +93,7 @@ export function altPercent(presses: KeyPress[]): number | null {
   return alternate + single > 0 ? (alternate / (alternate + single)) * 100 : null;
 }
 
-export interface ReplayRow { id: string; k1: number; k2: number; altPct: number | null; miss: number; sliderBreaks: number; meanDeviation: number | null }
+export interface ReplayRow { id: string; recorded: boolean; judged: boolean; k1: number; k2: number; altPct: number | null; miss: number; sliderBreaks: number; meanDeviation: number | null }
 
 export interface PrimaryMetrics {
   ur: number | null;
@@ -106,6 +123,9 @@ export interface ScopeMetrics {
   overaimPct: number | null;
   underaimPct: number | null;
   effectiveCount: number;
+  landingCount: number;
+  recorded: boolean;
+  incomplete: boolean;
   rows: ReplayRow[];
   primary: PrimaryMetrics | null;
   radar: RadarPoint[];
@@ -151,6 +171,9 @@ export function computeScopeMetrics(
   let missCount = 0;
   let devSum = 0;
   let effectiveCount = 0;
+  let landingCount = 0;
+  let recordedSeconds = 0;
+  let incomplete = false;
   let over = 0;
   let under = 0;
   let breakCount = 0;
@@ -166,24 +189,32 @@ export function computeScopeMetrics(
     let rk2 = 0;
     for (const p of presses) p.key === 'K1' ? rk1++ : rk2++;
     let rMiss = 0;
-    let rBreaks = 0;
+    let judged = false;
+    const events = breakEvents(rep.analysis.judgments);
+    const [lo, hi] = scopeRange(events, byTime, scope, durationMs);
+    const rBreaks = hi - lo;
+    const end = rep.frames.at(-1)?.time ?? 0;
+    recordedSeconds += Math.max(0, Math.min(scope.endMs, end) - scope.startMs) / 1000;
     let rDev = 0;
     let rEff = 0;
     const isPrimary = !!primary && rep.id === primary.id;
+    if (isPrimary && rBreaks) primaryFirstBreak = events[lo].judgment;
     for (const j of judg) {
-      if (!isEffective(j)) continue;
-      rEff++;
-      rDev += j.radialOffset;
-      if (j.isOveraim) over++;
-      if (j.isUnderaim) under++;
+      if (!isEffective(j)) {
+        if (j.objectType !== 'spinner') incomplete = true;
+        continue;
+      }
+      if (!j.slider?.break) judged = true;
+      effectiveCount++;
       if (j.judgment === 'MISS') {
         rMiss++;
         if (isPrimary && !primaryFirstMiss) primaryFirstMiss = j;
       }
-      if (isSliderBreak(j)) {
-        rBreaks++;
-        if (isPrimary && !primaryFirstBreak) primaryFirstBreak = j;
-      }
+      if (!hasLanding(j)) continue;
+      rEff++;
+      rDev += j.radialOffset;
+      if (j.isOveraim) over++;
+      if (j.isUnderaim) under++;
       if (j.lateralOffset !== null && j.longitudinalOffset !== null) {
         radar.push({ replayId: rep.id, lateral: j.lateralOffset, longitudinal: j.longitudinalOffset, miss: j.judgment === 'MISS' });
       }
@@ -193,12 +224,12 @@ export function computeScopeMetrics(
     missCount += rMiss;
     breakCount += rBreaks;
     devSum += rDev;
-    effectiveCount += rEff;
-    rows.push({ id: rep.id, k1: rk1, k2: rk2, altPct: altPercent(presses), miss: rMiss, sliderBreaks: rBreaks, meanDeviation: rEff ? rDev / rEff : null });
+    landingCount += rEff;
+    const recorded = end > scope.startMs || !!(judged || rBreaks || presses.length);
+    rows.push({ id: rep.id, recorded, judged: judged || rBreaks > 0, k1: rk1, k2: rk2, altPct: altPercent(presses), miss: rMiss, sliderBreaks: rBreaks, meanDeviation: rEff ? rDev / rEff : null });
   }
 
   const total = k1 + k2;
-  const seconds = (scope.endMs - scope.startMs) / 1000;
   let missReason: string = MISS_REASON_NONE;
   if (primaryFirstMiss) missReason = (primaryFirstMiss as Judgment).missReason;
   else if (missCount > 0) missReason = MISS_REASON_OTHERS;
@@ -211,14 +242,17 @@ export function computeScopeMetrics(
     k2,
     k1Pct: total ? (k1 / total) * 100 : null,
     k2Pct: total ? (k2 / total) * 100 : null,
-    kps: selected.length && seconds > 0 ? total / selected.length / seconds : null,
+    incomplete,
+    recorded: recordedSeconds > 0 || effectiveCount > 0 || breakCount > 0 || total > 0,
+    kps: recordedSeconds > 0 ? total / recordedSeconds : null,
     missCount,
     missReason,
     sliderBreakCount: breakCount,
     sliderBreakReason,
-    meanDeviation: effectiveCount ? devSum / effectiveCount : null,
-    overaimPct: effectiveCount ? (over / effectiveCount) * 100 : null,
-    underaimPct: effectiveCount ? (under / effectiveCount) * 100 : null,
+    meanDeviation: landingCount ? devSum / landingCount : null,
+    overaimPct: radar.length ? (over / radar.length) * 100 : null,
+    underaimPct: radar.length ? (under / radar.length) * 100 : null,
+    landingCount,
     effectiveCount,
     rows,
     primary: primary ? computePrimaryMetrics(primary, scope, durationMs) : null,

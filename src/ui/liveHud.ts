@@ -1,5 +1,5 @@
-import { getActiveGroup, getPrimaryReplay, getSelectedReplays, replayColor, state } from '../app/state';
-import type { AnalyzedReplay } from '../core/analysis/metrics';
+import { getActiveGroup, getPrimaryReplay, getSelectedReplays, replayColor, replayLabel, state } from '../app/state';
+import { breakEvents, hasLanding, type AnalyzedReplay } from '../core/analysis/metrics';
 import { sampleCursor } from '../core/replay/frames';
 import type { Judgment, Replay } from '../core/types';
 import { $, h, setChildren, setText } from './dom';
@@ -51,7 +51,7 @@ export function rebuildKeyCards(): void {
     });
     return h('div', { class: 'bg-slate-900/90 border border-slate-800 rounded-lg p-2 flex flex-col gap-1.5', style: { 'border-left': `3px solid ${replayColor(rep)}` } },
       h('div', { class: 'text-[10px] font-semibold text-slate-200 flex items-center justify-between gap-1 min-w-0' },
-        h('span', { class: 'truncate', title: rep.playerName }, rep.playerName.replace(/^LocalPlayer /, '')), status),
+        h('span', { class: 'truncate', title: rep.playerName }, replayLabel(rep)), status),
       h('div', { class: 'grid grid-cols-2 gap-1.5' }, k1Tile, k2Tile),
     );
   });
@@ -66,13 +66,31 @@ function nearestJudgment(judgments: Judgment[], t: number): Judgment | null {
     if (judgments[mid].noteTime < t) lo = mid + 1;
     else hi = mid;
   }
+  const events = breakEvents(judgments);
+  let left = 0;
+  let right = events.length;
+  while (left < right) {
+    const mid = (left + right) >> 1;
+    if (events[mid].time < t) left = mid + 1;
+    else right = mid;
+  }
   let best: Judgment | null = null;
+  let distance = NEAREST_JUDGMENT_MS;
+  for (const event of [events[left], events[left - 1]]) {
+    if (event && Math.abs(event.time - t) < distance) {
+      best = event.judgment;
+      distance = Math.abs(event.time - t);
+    }
+  }
   for (let i = Math.max(0, lo - 3); i < Math.min(judgments.length, lo + 3); i++) {
     const j = judgments[i];
     if (j.judgment === 'SKIP') continue;
-    if (!best || Math.abs(j.noteTime - t) < Math.abs(best.noteTime - t)) best = j;
+    if (Math.abs(j.noteTime - t) < distance) {
+      best = j;
+      distance = Math.abs(j.noteTime - t);
+    }
   }
-  return best && Math.abs(best.noteTime - t) < NEAREST_JUDGMENT_MS ? best : null;
+  return best;
 }
 
 export function renderHud(): void {
@@ -81,6 +99,7 @@ export function renderHud(): void {
   if (!g) {
     setText('canvasBeatmapTitleHud', '没有谱面');
     setText('canvasFrameMetricsHud', '');
+    for (const id of ['hudCurrentTimeFrame', 'hudCursorXY', 'hudCursorVelocity', 'hudNearestJudgment']) setText(id, DASH);
     return;
   }
   const b = g.beatmap;
@@ -88,23 +107,26 @@ export function renderHud(): void {
   const pri = getPrimaryReplay();
   const cur = pri ? sampleCursor(pri.frames, t) : null;
   const frameLabel = cur ? `#${cur.frameIndex}` : DASH;
-  setText('canvasFrameMetricsHud', `时间: ${formatTimeMs(t)} | 帧 ${frameLabel} | 叠加轨迹: ${cards.length} 条`);
+  setText('canvasFrameMetricsHud', `${formatTimeMs(t)} · ${frameLabel} · ${cards.length} 条轨迹`);
   setText('hudCurrentTimeFrame', `${(t / 1000).toFixed(3)}s (${frameLabel})`);
   setText('hudCursorXY', cur ? `(${cur.x.toFixed(1)}, ${cur.y.toFixed(1)})` : DASH);
   setText('hudCursorVelocity', cur ? `${cur.velocity.toFixed(2)} px/ms` : DASH);
 
   const jEl = $('hudNearestJudgment');
-  const near = pri ? nearestJudgment(pri.analysis.judgments, t) : null;
+  const near = pri && cur ? nearestJudgment(pri.analysis.judgments, t) : null;
   if (near) {
-    const brk = near.judgment !== 'MISS' ? near.slider?.break ?? null : null;
+    const brk = near.slider?.break && Math.abs(near.slider.break.time - t) < NEAREST_JUDGMENT_MS ? near.slider.break : null;
     const parts = near.slider && near.judgment !== 'MISS' ? ` · 滑条 ${near.slider.hitParts}/${near.slider.totalParts}` : '';
-    jEl.textContent = `${near.judgment}${brk ? ' 断连' : ''} (${near.radialOffset.toFixed(1)}px / ${near.keyUsed ?? '无按键'})${parts}`;
+    const label = hasLanding(near)
+      ? `${near.judgment} (${near.radialOffset.toFixed(1)}px / ${near.keyUsed ?? '无按键'})${parts}`
+      : `${near.judgment} · ${near.missReason || '未按键'}`;
+    setText('hudNearestJudgment', brk ? `断连 · ${brk.reason}` : label);
     jEl.className = near.judgment === 'MISS'
       ? 'text-rose-400 font-bold truncate ml-auto max-w-full'
       : brk ? 'text-orange-300 font-bold truncate ml-auto max-w-full' : 'text-emerald-300 font-semibold truncate ml-auto max-w-full';
     jEl.title = brk ? brk.reason : near.missReason || (near.slider?.checks.find((c) => !c.hit)?.reason ?? '');
   } else {
-    jEl.textContent = pri ? '移动中' : DASH;
+    setText('hudNearestJudgment', pri ? (cur ? '移动中' : '回放结束') : DASH);
     jEl.className = 'text-slate-400 truncate ml-auto max-w-full';
     jEl.title = '';
   }
@@ -113,7 +135,7 @@ export function renderHud(): void {
     const s = sampleCursor(card.rep.frames, t);
     const k1 = !!s?.k1;
     const k2 = !!s?.k2;
-    const status = k1 || k2 ? '按下中' : '空闲';
+    const status = !s ? '结束' : k1 || k2 ? '按下' : '空闲';
     if (card.status.textContent !== status) card.status.textContent = status;
     card.k1Tile.classList.toggle('pressed-k1', k1);
     card.k2Tile.classList.toggle('pressed-k2', k2);

@@ -19,7 +19,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "fixtures": "python3 scripts/make_fixtures.py",
+    "fixtures": "node scripts/fixtures.mjs",
     "smoke": "vite build && node scripts/smoke.mjs",
     "perf": "vite build && node scripts/perf.mjs",
     "screenshot": "vite build && node scripts/screenshot.mjs"

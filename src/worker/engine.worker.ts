@@ -1,5 +1,7 @@
 /// <reference lib="webworker" />
-import { engineOps } from '../core/engineOps';
+import { createEngineOps } from '../core/engineOps';
+
+const engineOps = createEngineOps();
 
 interface Request { id: number; op: keyof typeof engineOps; args: unknown[] }
 

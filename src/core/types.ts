@@ -158,6 +158,8 @@ export interface Judgment {
   objectType: HitObjectType;
   judgment: JudgmentKind;
   pressed: boolean;
+  /** A press inside the time window but outside the circle. */
+  outsidePress?: boolean;
   hitTime: number | null;
   hitX: number;
   hitY: number;
@@ -211,6 +213,10 @@ export interface ReplayAnalysis {
 
 export interface Replay {
   id: string;
+  /** File identity within the current directory binding. Manual imports have no local key. */
+  localKey?: string;
+  /** Only for checking an already loaded file on browsers without change events. */
+  localStamp?: { size: number; lastModified: number };
   source: 'demo' | 'file';
   fileName: string;
   beatmapMd5: string;

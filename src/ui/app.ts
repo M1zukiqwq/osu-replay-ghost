@@ -81,6 +81,7 @@ export async function startApp(): Promise<void> {
 
   const onImported = (o: ImportOutcome) => {
     if (!o.report.items.length) return;
+    if (state.pending.length && document.getElementById('libraryPanel')?.hidden) document.getElementById('btnLibrary')?.click();
     const failed = o.report.items.some((i) => i.status === 'failed' || i.status === 'pending');
     showToast(`导入完成（${o.report.origin}）`, summarize(o.report), failed ? 'pink' : 'emerald', {
       label: '查看明细',
@@ -108,7 +109,14 @@ export async function startApp(): Promise<void> {
 
   bindSidebar({
     library: ctx.library,
-    open: (md5) => void preview.open(md5),
+    open: async (md5) => {
+      await preview.open(md5);
+      if (state.preview.key !== md5 || state.preview.loading) return;
+      if (state.preview.error) showToast('无法打开谱面', state.preview.error, 'pink');
+      else if (matchMedia('(max-width: 1179px)').matches && !document.getElementById('libraryPanel')?.hidden) {
+        document.getElementById('btnLibrary')?.click();
+      }
+    },
     loadMore: () => void preview.loadMore(),
     localCount: (md5) => (watcher.hasSource ? watcher.countFor(md5) : null),
   });

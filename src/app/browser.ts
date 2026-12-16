@@ -1,4 +1,4 @@
-import { beatmapInfoFrom, parseSearchQuery, searchBeatmaps } from '../core/beatmapSearch';
+import { beatmapInfoFrom, type SearchResult } from '../core/beatmapSearch';
 import type { Beatmap, BeatmapInfo } from '../core/types';
 import { updateBrowser } from './actions';
 import type { Library } from './library';
@@ -30,19 +30,9 @@ export function setBrowserTab(tab: BrowserTab): void {
   updateBrowser({ tab });
 }
 
-function* catalog(library: Library): Generator<BeatmapInfo> {
-  const seen = new Set<string>();
-  for (const info of library.allInfos()) {
-    seen.add(info.md5);
-    yield info;
-  }
-  for (const g of state.groups) if (!seen.has(g.key)) yield infoOfLoaded(g.beatmap);
-}
-
-/** Searches osu!.db plus loaded maps by Beatmap ID / set ID / link / MD5 / keywords. */
-export function searchCatalog(library: Library, query: string): void {
-  const { items, total } = searchBeatmaps(catalog(library), parseSearchQuery(query), SEARCH_LIMIT);
-  updateBrowser({ query, results: items, resultTotal: total, tab: query.trim() ? 'search' : state.browser.tab });
+/** The worker indexes database entries once. Only additional local metadata crosses per query. */
+export function searchCatalog(library: Library, query: string): Promise<SearchResult> {
+  return library.search(query, SEARCH_LIMIT, state.groups.map(g => infoOfLoaded(g.beatmap)));
 }
 
 /** Recently played maps from the Data/r index, newest first. */

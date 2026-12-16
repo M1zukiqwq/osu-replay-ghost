@@ -1,8 +1,8 @@
-import { quickSelect, setPrimary, toggleReplay, type ActionResult } from '../app/actions';
+import { quickSelect, setPrimary, toggleReplay, updateBrowser, type ActionResult } from '../app/actions';
 import { SEARCH_LIMIT, searchCatalog, setBrowserTab } from '../app/browser';
 import type { Library } from '../app/library';
 import { PAGE_SIZE } from '../app/preview';
-import { getActiveGroup, isAnalyzable, replayColor, state, type BrowserTab, type Group, type RecentMap } from '../app/state';
+import { getActiveGroup, isAnalyzable, replayColor, replayLabel, state, type BrowserTab, type Group, type RecentMap } from '../app/state';
 import { unstableRate, isHit } from '../core/analysis/metrics';
 import { modsLabel } from '../core/replay/mods';
 import type { Beatmap, BeatmapInfo, Replay } from '../core/types';
@@ -125,7 +125,7 @@ function loadedCard(g: Group): HTMLButtonElement {
   const hint = versionHint(b);
   return cardShell(g.key,
     h('div', { class: 'flex items-center justify-between gap-1' },
-      h('span', { class: 'flex items-center gap-1 min-w-0' },
+      h('span', { class: 'flex items-center gap-1 shrink-0' },
         chip('bg-slate-950 font-bold text-cyan-300 border border-slate-700', b.beatmapId === null ? '未上传' : `ID #${b.beatmapId}`),
         b.source === 'demo' ? demoChip() : null,
         g.transient ? chip('bg-slate-800 text-slate-400', '临时', '从谱面浏览打开，打开更多谱面后会自动释放') : null,
@@ -140,7 +140,7 @@ function loadedCard(g: Group): HTMLButtonElement {
       h('span', { class: 'text-pink-300 font-medium truncate' }, `[${b.version}]`),
       h('div', { class: 'flex items-center gap-1.5 font-mono text-[10px] shrink-0' },
         h('span', { class: 'px-1.5 py-0.5 rounded bg-slate-800 text-slate-200' }, `${g.replays.length} Replays`),
-        h('span', {
+        !g.replays.length ? null : h('span', {
           class: `px-1.5 py-0.5 rounded ${settledMiss > 0 ? 'bg-rose-500/20 text-rose-300' : 'bg-emerald-500/20 text-emerald-300'}`,
           title: '各回放 .osr 结算 Miss 之和',
         }, `结算 ${settledMiss} Miss`),
@@ -167,11 +167,12 @@ function browserHint(tab: BrowserTab): string {
     if (!b.resultTotal) return `没有匹配的 osu!standard 谱面${scope}`;
     return `找到 ${b.resultTotal} 张${b.resultTotal > SEARCH_LIMIT ? `，显示前 ${SEARCH_LIMIT} 张` : ''}${scope}`;
   }
-  return '内存中的谱面：演示、手动导入，以及最近从「最近游玩 / 搜索」打开的几张（更早的会自动释放）。';
+  return '';
 }
 
 export function renderBrowser(): void {
   const b = state.browser;
+  if (state.watcher.status === 'scanning' && !b.query) $<HTMLInputElement>('beatmapSearchInput').value = '';
   document.querySelectorAll<HTMLButtonElement>('.browser-tab-btn').forEach((btn) => {
     btn.className = btn.dataset.browserTab === b.tab ? TAB_ON : TAB_OFF;
   });
@@ -195,7 +196,7 @@ export function renderPreviewStatus(): void {
   const p = state.preview;
   const box = $('previewStatus');
   const more = $<HTMLButtonElement>('btnPreviewLoadMore');
-  const relevant = p.key !== null && p.key === state.activeKey && (p.loading || p.error !== null || p.total !== null);
+  const relevant = p.key !== null && (p.loading || p.error !== null || (p.key === state.activeKey && p.total !== null));
   box.classList.toggle('hidden', !relevant);
   if (!relevant) return;
   const text = $('previewStatusText');
@@ -203,28 +204,38 @@ export function renderPreviewStatus(): void {
   if (p.error) msg = `⚠ ${p.error}`;
   else if (p.loading) msg = p.total === null ? '正在查找本地回放…' : `正在读取本地回放（共 ${p.total} 条）…`;
   else if (p.total === 0) msg = 'Data/r 与 Replays/ 中没有这张谱面的回放';
-  else msg = `本地回放 ${p.total} 条，已读取 ${p.loaded} 条`;
+  else msg = `本地回放 ${p.total} 条，已读取 ${p.loaded} 条` + (p.failed ? `，失败 ${p.failed} 条（重新打开可重试）` : '');
   text.textContent = msg;
   text.className = p.error ? 'text-rose-300 min-w-0' : 'text-slate-300 min-w-0';
-  const rest = p.total === null ? 0 : p.total - p.loaded;
+  const rest = p.total === null || p.error ? 0 : p.total - p.loaded - p.failed;
   more.classList.toggle('hidden', p.loading || rest <= 0);
   more.textContent = `再读取 ${Math.min(PAGE_SIZE, rest)} 条更早的`;
 }
 
-function fullMapUr(r: Replay): number | null {
-  if (!r.analysis) return null;
-  return unstableRate(r.analysis.judgments.filter(isHit).map((j) => j.timeError as number));
+const summaries = new WeakMap<Replay, { k1: number; k2: number; ur: number | null }>();
+function summary(r: Replay) {
+  let stats = summaries.get(r);
+  if (!stats) {
+    const a = r.analysis;
+    const k1 = a?.keyPresses.reduce((count, k) => count + Number(k.key === 'K1'), 0) ?? 0;
+    const ur = a ? unstableRate(a.judgments.filter(isHit).map(j => j.timeError!)) : null;
+    stats = { k1, k2: (a?.keyPresses.length ?? 0) - k1, ur };
+    summaries.set(r, stats);
+  }
+  return stats;
 }
 
+const rowCache = new WeakMap<Replay, { checked: boolean; primary: boolean; row: HTMLElement }>();
 function replayRow(rep: Replay): HTMLElement {
   const analyzable = isAnalyzable(rep);
   const checked = analyzable && state.selectedIds.has(rep.id);
   const primary = analyzable && state.primaryId === rep.id;
+  const cached = rowCache.get(rep);
+  if (cached && cached.checked === checked && cached.primary === primary) return cached.row;
   const color = replayColor(rep);
   const h0 = rep.header;
   const a = rep.analysis;
-  const k1 = a ? a.keyPresses.filter((k) => k.key === 'K1').length : null;
-  const k2 = a ? a.keyPresses.filter((k) => k.key === 'K2').length : null;
+  const { k1, k2, ur } = summary(rep);
 
   const checkbox = h('input', {
     type: 'checkbox',
@@ -254,7 +265,7 @@ function replayRow(rep: Replay): HTMLElement {
       h('label', { class: `flex items-center gap-2 flex-1 min-w-0 ${analyzable ? 'cursor-pointer' : 'cursor-not-allowed'}` },
         checkbox,
         h('span', { class: 'w-2.5 h-2.5 rounded-full shrink-0', style: { background: color } }),
-        h('span', { class: 'text-xs font-bold text-white truncate', title: `${rep.playerName}\n${rep.fileName}` }, rep.playerName || '(无名)'),
+        h('span', { class: 'text-xs font-bold text-white truncate', title: `${rep.playerName}\n${rep.fileName}` }, replayLabel(rep)),
         rep.source === 'demo' ? demoChip() : null,
       ),
       analyzable
@@ -265,7 +276,7 @@ function replayRow(rep: Replay): HTMLElement {
             }`,
             title: '设为主视角回放',
             on: { click: () => report(setPrimary(rep.id)) },
-          }, primary ? '★ 主视角' : '☆ 设为主视角')
+          }, primary ? '★ 主视角' : '☆ 设为主')
         : h('span', {
             class: 'px-1.5 py-0.5 rounded text-[10px] font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/40 shrink-0',
             title: rep.decodeError ?? '',
@@ -290,9 +301,10 @@ function replayRow(rep: Replay): HTMLElement {
         ? h('span', null, 'K1: ', h('strong', { class: 'text-cyan-300' }, String(k1)), ' · K2: ', h('strong', { class: 'text-pink-300' }, String(k2)))
         : h('span', { class: 'text-rose-300/80 truncate', title: rep.decodeError ?? '' }, rep.decodeError ?? '谱面缺失，未分析'),
       h('span', { title: 'UR、Miss 与滑条断连为全图模拟判定；时间为 .osr 记录的游玩时间' },
-        `UR(模拟) ${num(fullMapUr(rep), 1)}${simulated} · ${playedAtLabel(rep.playedAt)}`),
+        `UR ${num(ur, 1)}${simulated} · ${playedAtLabel(rep.playedAt)}`),
     ),
   );
+  rowCache.set(rep, { checked, primary, row });
   return row;
 }
 
@@ -310,7 +322,13 @@ export function renderReplayList(): void {
     setChildren(container, h('div', { class: 'text-[11px] text-slate-500 p-2' }, '这张谱面还没有回放。'));
     return;
   }
-  setChildren(container, ...g.replays.map(replayRow));
+  const rows = g.replays.map(replayRow);
+  const reordered = rows.some((row, i) => row.parentNode === container && container.children[i] !== row);
+  if (reordered || rows.length !== container.childElementCount) setChildren(container, ...rows);
+  else rows.forEach((row, i) => {
+    const old = container.children[i];
+    if (old !== row) old.replaceWith(row);
+  });
 }
 
 export function renderPending(): void {
@@ -335,22 +353,41 @@ export function bindSidebar(d: BrowserDeps): void {
   deps = d;
   const input = $<HTMLInputElement>('beatmapSearchInput');
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let request = 0;
+  const search = async (openOnly: boolean) => {
+    const id = ++request;
+    const query = input.value;
+    const revision = deps.library.revision;
+    const current = () => id === request && revision === deps.library.revision && input.value === query;
+    try {
+      const { items, total } = await searchCatalog(deps.library, query);
+      if (!current()) return;
+      updateBrowser({ query, results: items, resultTotal: total, tab: query.trim() ? 'search' : state.browser.tab });
+      if (openOnly && total === 1) deps.open(items[0].md5);
+    } catch (e) {
+      if (current()) showToast('搜索失败', (e as Error).message, 'pink');
+    }
+  };
   input.addEventListener('input', () => {
+    request++;
     if (timer) clearTimeout(timer);
-    timer = setTimeout(() => searchCatalog(deps.library, input.value), SEARCH_DEBOUNCE_MS);
+    timer = setTimeout(() => void search(false), SEARCH_DEBOUNCE_MS);
   });
   input.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter') return;
+    if (e.key !== 'Enter' || e.isComposing) return;
     if (timer) clearTimeout(timer);
-    searchCatalog(deps.library, input.value);
-    const first = state.browser.results[0];
-    if (first && state.browser.resultTotal === 1) deps.open(first.md5);
+    void search(true);
   });
   document.querySelectorAll<HTMLButtonElement>('.browser-tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const tab = btn.dataset.browserTab as BrowserTab;
+      if (timer) clearTimeout(timer);
+      request++;
       setBrowserTab(tab);
-      if (tab === 'search') input.focus();
+      if (tab === 'search') {
+        input.focus();
+        void search(false);
+      }
     });
   });
   $('btnPreviewLoadMore').addEventListener('click', () => deps.loadMore());
