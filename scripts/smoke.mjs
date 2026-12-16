@@ -1,10 +1,12 @@
 // End-to-end smoke test against the production build in headless Chrome, with all external network blocked.
 // Usage: npm run build && node scripts/smoke.mjs [--shots]
+//        npm run build:single && node scripts/smoke.mjs --single   (the release file opened from file://)
 import { startBrowser } from './browser.mjs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const { browser, url: URL, close } = await startBrowser();
+const single = process.argv.includes('--single');
+const { browser, url: URL, close } = await startBrowser({ single });
 const shots = process.argv.includes('--shots');
 const fixtures = join(import.meta.dirname, '..', 'tests', 'fixtures');
 
@@ -47,6 +49,19 @@ try {
   const bg = await page.$eval('header', (e) => getComputedStyle(e).position);
   check(bg === 'sticky', 'tailwind styles applied (header is sticky)');
   if (shots) await page.screenshot({ path: join(import.meta.dirname, '../dist/smoke-1.png'), fullPage: true });
+  if (single) {
+    // A downloaded release is opened from file://; folder binding and its saved handle must still work there.
+    const env = await page.evaluate(async () => ({
+      secure: isSecureContext,
+      picker: typeof window.showDirectoryPicker === 'function',
+      idb: await new Promise((done) => {
+        const req = indexedDB.open('__smoke_probe');
+        req.onsuccess = () => { req.result.close(); indexedDB.deleteDatabase('__smoke_probe'); done(true); };
+        req.onerror = () => done(false);
+      }),
+    }));
+    check(env.secure && env.picker && env.idb, `single file: folder binding is available from file:// (${JSON.stringify(env)})`);
+  }
 
   // The bind dialog offers both clients, each with a picker and a one-off snapshot read, and closes on Esc.
   await page.click('#btnBindOsuDir');

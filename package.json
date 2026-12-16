@@ -1,8 +1,8 @@
 {
   "name": "osu-replay-ghost",
   "private": true,
-  "version": "3.0.0",
-  "description": "Browser-based osu! stable replay analyzer — time-slice miss diagnosis, multi-replay ghost trail comparison, frame-by-frame K1/K2 playback and aim offset analysis.",
+  "version": "3.1.0",
+  "description": "Browser-based osu! stable and osu!lazer replay analyzer — time-slice miss diagnosis, multi-replay ghost trail comparison, frame-by-frame K1/K2 playback and aim offset analysis.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -16,11 +16,13 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:single": "tsc --noEmit && vite build --mode single",
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "fixtures": "node scripts/fixtures.mjs",
     "smoke": "vite build && node scripts/smoke.mjs",
+    "smoke:single": "vite build --mode single && node scripts/smoke.mjs --single",
     "e2e:lazer": "node scripts/lazer-e2e.mjs",
     "perf": "vite build && node scripts/perf.mjs",
     "screenshot": "vite build && node scripts/screenshot.mjs"

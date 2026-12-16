@@ -5,6 +5,7 @@ import type { SynthConfig } from '../core/demo/synthetic';
 import type { OsuDbIndex } from '../core/formats/osudb';
 import type { LazerRecord } from '../core/lazerFiles';
 import type { Beatmap, BeatmapInfo, Frame, ModProfile, ReplayAnalysis } from '../core/types';
+import { spawnEngineWorker } from './engineWorker';
 
 export interface Engine {
   decodeReplay(bytes: Uint8Array, map?: Beatmap): Promise<DecodedScore>;
@@ -43,7 +44,7 @@ interface Pending {
 }
 
 export function createWorkerEngine(): Engine {
-  const worker = new Worker(new URL('../worker/engine.worker.ts', import.meta.url), { type: 'module' });
+  const worker = spawnEngineWorker();
   const pending = new Map<number, Pending>();
   let seq = 0;
   worker.onmessage = (e: MessageEvent) => {

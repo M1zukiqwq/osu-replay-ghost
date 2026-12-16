@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import puppeteer from 'puppeteer-core';
 import { preview } from 'vite';
 
@@ -16,8 +17,18 @@ function executable() {
   return path;
 }
 
-export async function startBrowser() {
+/**
+ * Starts headless Chrome plus a preview server for dist/. With `single`, the page is the single-file
+ * build opened straight from disk (file://), exactly as a downloaded release is used.
+ */
+export async function startBrowser({ single = false } = {}) {
   const executablePath = executable();
+  if (single) {
+    const file = join(import.meta.dirname, '..', 'dist-single', 'osu-replay-ghost.html');
+    if (!existsSync(file)) throw new Error(`找不到 ${file}，请先运行 npm run build:single`);
+    const browser = await puppeteer.launch({ executablePath, headless: true });
+    return { browser, url: pathToFileURL(file).href, close: () => browser.close() };
+  }
   const server = await preview({ preview: { host: '127.0.0.1', port: 0, open: false } });
   try {
     const browser = await puppeteer.launch({ executablePath, headless: true });

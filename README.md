@@ -60,6 +60,15 @@
 
 ## 快速开始
 
+### 直接使用（推荐）
+
+1. 在 [Releases](https://github.com/M1zukiqwq/osu-replay-ghost/releases/latest) 下载 `osu-replay-ghost.html`。
+2. 用 Chrome 或 Edge 双击打开。
+
+这是一个单独的 HTML 文件，脚本、样式、字体和后台线程都打包在里面，不需要安装 Node.js，也不需要联网。绑定 osu! 目录需要 Chrome / Edge 86 及以上版本（File System Access API）；Firefox 和 Safari 只能手动导入或拖入文件。
+
+### 从源码运行
+
 需要 Node.js 20.19+ 或 22.12+。
 
 ```bash
@@ -74,8 +83,9 @@ npm run dev
 构建可以离线使用的静态版本：
 
 ```bash
-npm run build      # 输出到 dist/
-npm run preview    # 本地预览 dist/
+npm run build         # 输出到 dist/
+npm run preview       # 本地预览 dist/
+npm run build:single  # 输出单文件版本 dist-single/osu-replay-ghost.html，可直接双击打开
 ```
 
 `dist/` 是纯静态文件，可以部署到任何静态托管服务（需要 HTTPS 才能使用目录绑定）。
@@ -156,6 +166,7 @@ npm run preview    # 本地预览 dist/
 npm test             # 单元测试（Vitest）
 npm run typecheck    # 类型检查
 npm run smoke        # 构建后用无头 Chrome 跑端到端检查（屏蔽外网）
+npm run smoke:single # 对单文件版本以 file:// 方式打开跑同样的检查
 npm run perf         # 长谱面（5 分钟 / 1500 物件）的播放帧率与拖选卡顿检查
 npm run e2e:lazer    # 用模拟的 lazer 数据目录跑绑定、索引、新成绩监听和重建索引流程
 npm run fixtures     # 重新生成测试样本（需要 Python 3）

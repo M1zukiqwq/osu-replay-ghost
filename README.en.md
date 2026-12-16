@@ -62,6 +62,15 @@ Everything is parsed and computed locally in your browser. **No files are upload
 
 ## Quick start
 
+### Download and open (recommended)
+
+1. Download `osu-replay-ghost.html` from [Releases](https://github.com/M1zukiqwq/osu-replay-ghost/releases/latest).
+2. Double-click it to open it in Chrome or Edge.
+
+It is a single HTML file with the scripts, styles, fonts and worker built in. No Node.js or network connection is needed. Binding your osu! folder needs Chrome / Edge 86 or later (File System Access API); in Firefox and Safari you can still pick or drop files.
+
+### Run from source
+
 Requires Node.js 20.19+ or 22.12+.
 
 ```bash
@@ -76,8 +85,9 @@ Open <http://localhost:5173> in your browser.
 To build a static version that works offline:
 
 ```bash
-npm run build      # output in dist/
-npm run preview    # preview dist/ locally
+npm run build         # output in dist/
+npm run preview       # preview dist/ locally
+npm run build:single  # single-file version in dist-single/osu-replay-ghost.html, opens straight from disk
 ```
 
 `dist/` is plain static files and can be hosted anywhere. Folder binding needs HTTPS when hosted.
@@ -158,6 +168,7 @@ Click 「导入文件」 (manual import), or drop files onto the page. Replays f
 npm test             # unit tests (Vitest)
 npm run typecheck    # type check
 npm run smoke        # build + end-to-end checks in headless Chrome (external network blocked)
+npm run smoke:single # the same checks against the single-file version opened from file://
 npm run perf         # frame rate and drag responsiveness on a 5-minute / 1500-object map
 npm run e2e:lazer    # binding, indexing, new-play detection and index rebuild against a simulated lazer data folder
 npm run fixtures     # regenerate test fixtures (needs Python 3)
